@@ -245,3 +245,5 @@ Spot 抢占式实例价格低廉但没有容量保证，当可用区 GPU 资源�
 ## License
 
 基于 [MIT License](LICENSE) 开源。欢迎提交 Issue 与 Pull Request 一起改进 ComfyOrbit。
+
+> **第三方组件与商标声明**：二进制 Release 包内附带的 Microsoft Edge WebView2 组件版权归 Microsoft Corporation 所有，适用微软 WebView2 SDK 许可（详见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)）。本项目为独立开源工具，与 Comfy Org、Google Cloud、NVIDIA 或 Microsoft 无官方隶属或背书关系。

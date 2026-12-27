@@ -142,3 +142,5 @@ Portable `config.json` next to `ComfyOrbit.exe` takes precedence; otherwise `%LO
 ## License
 
 Released under the [MIT License](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+> **Third-Party & Trademark Notice**: The Microsoft Edge WebView2 binaries bundled in Release archives are Copyright © Microsoft Corporation and governed by the Microsoft Edge WebView2 SDK License (see [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)). ComfyOrbit is an independent open-source project and is not affiliated with or endorsed by Comfy Org, Google Cloud, NVIDIA, or Microsoft.

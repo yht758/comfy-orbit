@@ -1,0 +1,25 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+
+ComfyOrbit itself is licensed under the MIT License (see LICENSE).
+This repository does NOT commit the following proprietary binaries; they are
+fetched directly from official NuGet during build and may be bundled in binary
+Release archives. They are NOT covered by the MIT License of ComfyOrbit:
+
+--------------------------------------------------------------------------------
+Microsoft.Web.WebView2 (1.0.2535.41)
+--------------------------------------------------------------------------------
+Included files in binary Release packages (under webview2/):
+  - Microsoft.Web.WebView2.Core.dll
+  - Microsoft.Web.WebView2.WinForms.dll
+  - WebView2Loader.dll
+
+Copyright (c) Microsoft Corporation. All rights reserved.
+Source:  https://www.nuget.org/packages/Microsoft.Web.WebView2/
+License: Microsoft Software License Terms for Microsoft Edge WebView2 SDK
+         https://aka.ms/MicrosoftEdgeWebView2License
+
+--------------------------------------------------------------------------------
+External tools invoked locally (NOT bundled or redistributed):
+  - Google Cloud CLI (gcloud) - Google LLC
+  - OpenSSH Client (ssh.exe)  - Microsoft Windows / OpenBSD
+--------------------------------------------------------------------------------

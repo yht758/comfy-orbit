@@ -88,6 +88,7 @@ Remove-Item $icoPath -Force -ErrorAction SilentlyContinue
 
 Copy-Item (Join-Path $root "config.example.json") (Join-Path $dist "config.example.json") -Force
 Copy-Item (Join-Path $root "LICENSE") (Join-Path $dist "LICENSE") -Force
+Copy-Item (Join-Path $root "THIRD-PARTY-NOTICES.txt") (Join-Path $dist "THIRD-PARTY-NOTICES.txt") -Force
 
 Write-Host "运行内置自检 (--self-test) ..."
 $p = Start-Process -FilePath $outExe -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
@@ -105,6 +106,7 @@ if ($PackageZip) {
         Copy-Item $outExe $stage -Force
         Copy-Item (Join-Path $dist "config.example.json") $stage -Force
         Copy-Item (Join-Path $dist "LICENSE") $stage -Force
+        Copy-Item (Join-Path $dist "THIRD-PARTY-NOTICES.txt") $stage -Force
         Copy-Item $coreDll,$winFormsDll,$loaderDll (Join-Path $stage "webview2") -Force
         if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
         Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipOut -Force
