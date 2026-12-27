@@ -1,0 +1,15 @@
+{
+  "projectId": "your-gcp-project-id",
+  "zone": "asia-northeast1-c",
+  "instanceName": "comfyui-spot",
+  "sshUser": "your-ssh-user",
+  "sshKeyPath": "C:\\Users\\you\\.ssh\\comfyui_tunnel_key",
+  "knownHostsPath": "C:\\Users\\you\\.ssh\\comfyui_known_hosts",
+  "localPort": 18188,
+  "remotePort": 8188,
+  "gpuLabel": "NVIDIA L4 · 24 GB",
+  "regionLabel": "L4",
+  "hourlyCostUsd": 0.52,
+  "billingAccountId": "",
+  "provisioningModel": "SPOT"
+}

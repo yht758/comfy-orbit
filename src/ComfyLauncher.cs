@@ -1,0 +1,1746 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+internal static class Program
+{
+    [DllImport("user32.dll")]
+    static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+    [DllImport("user32.dll")]
+    static extern bool SetProcessDPIAware();
+
+    static void EnableHighDpi()
+    {
+        try
+        {
+            if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+        }
+        catch { }
+        try { SetProcessDPIAware(); } catch { }
+    }
+
+    // Main 中绝不直接引用任何 Microsoft.Web.WebView2.* 类型，确保 AssemblyResolve 先注册
+    [STAThread]
+    static int Main(string[] args)
+    {
+        if (args.Length == 1 && args[0] == "--self-test")
+        {
+            try
+            {
+                LauncherLogic.CheckSelf();
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(ex.ToString());
+                return 1;
+            }
+        }
+
+        AppDomain.CurrentDomain.AssemblyResolve += delegate(object sender, ResolveEventArgs e)
+        {
+            try
+            {
+                var shortName = new AssemblyName(e.Name).Name;
+                var candidate = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "webview2", shortName + ".dll");
+                if (File.Exists(candidate))
+                    return Assembly.LoadFrom(candidate);
+            }
+            catch { }
+            return null;
+        };
+
+        return RunGui(args);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int RunGui(string[] args)
+    {
+        EnableHighDpi();
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+
+        if (args.Length >= 2 && args[0] == "--preview")
+        {
+            string outPath = args[1];
+            string theme = args.Length >= 3 ? args[2] : "dark";
+            using (var form = new LauncherForm(true, outPath, theme))
+            {
+                Application.Run(form);
+            }
+            return File.Exists(outPath) ? 0 : 1;
+        }
+
+        Application.Run(new LauncherForm(false, null, null));
+        return 0;
+    }
+}
+
+internal sealed class LauncherConfig
+{
+    public string projectId = "";
+    public string zone = "asia-northeast1-c";
+    public string instanceName = "";
+    public string sshUser = "";
+    public string sshKeyPath = "";
+    public string knownHostsPath = "";
+    public int localPort = 18188;
+    public int remotePort = 8188;
+    public string gpuLabel = "Cloud GPU";
+    public string regionLabel = "GPU";
+    public double hourlyCostUsd = 0.52;
+    public string billingAccountId = "";
+    public string provisioningModel = "SPOT";
+
+    internal string UiUrl { get { return "http://127.0.0.1:" + localPort + "/"; } }
+    internal string ConsoleUrl
+    {
+        get
+        {
+            return String.IsNullOrWhiteSpace(projectId)
+                ? "https://console.cloud.google.com/compute/instances"
+                : "https://console.cloud.google.com/compute/instances?project=" + Uri.EscapeDataString(projectId.Trim());
+        }
+    }
+    internal string BillingCreditsUrl
+    {
+        get
+        {
+            return String.IsNullOrWhiteSpace(billingAccountId)
+                ? "https://console.cloud.google.com/billing"
+                : "https://console.cloud.google.com/billing/" + Uri.EscapeDataString(billingAccountId.Trim()) + "/credits";
+        }
+    }
+
+    internal bool IsConfigured()
+    {
+        return !IsPlaceholder(projectId, "your-gcp-project-id")
+            && !IsPlaceholder(zone, "")
+            && !IsPlaceholder(instanceName, "")
+            && !IsPlaceholder(sshUser, "your-ssh-user");
+    }
+
+    static bool IsPlaceholder(string val, string placeholder)
+    {
+        if (String.IsNullOrWhiteSpace(val)) return true;
+        return !String.IsNullOrEmpty(placeholder) && String.Equals(val.Trim(), placeholder, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal void Normalize()
+    {
+        projectId = (projectId ?? "").Trim();
+        zone = String.IsNullOrWhiteSpace(zone) ? "asia-northeast1-c" : zone.Trim();
+        instanceName = (instanceName ?? "").Trim();
+        sshUser = (sshUser ?? "").Trim();
+        sshKeyPath = (sshKeyPath ?? "").Trim();
+        knownHostsPath = (knownHostsPath ?? "").Trim();
+        if (localPort < 1 || localPort > 65535) localPort = 18188;
+        if (remotePort < 1 || remotePort > 65535) remotePort = 8188;
+        gpuLabel = String.IsNullOrWhiteSpace(gpuLabel) ? "Cloud GPU" : gpuLabel.Trim();
+        regionLabel = String.IsNullOrWhiteSpace(regionLabel) ? "GPU" : regionLabel.Trim();
+        if (hourlyCostUsd < 0 || double.IsNaN(hourlyCostUsd) || double.IsInfinity(hourlyCostUsd)) hourlyCostUsd = 0.52;
+        billingAccountId = (billingAccountId ?? "").Trim();
+        var pm = (provisioningModel ?? "SPOT").Trim().ToUpperInvariant();
+        provisioningModel = pm == "STANDARD" ? "STANDARD" : "SPOT";
+    }
+}
+
+internal sealed class VmInfo
+{
+    public string State;
+    public string IP;
+    public DateTime? LastStartUtc;
+    public int MaxRunSeconds;
+}
+
+internal sealed class SystemStatsInfo
+{
+    public bool Connected;
+    public string GpuName;
+    public double VramTotalGb;
+    public double VramUsedGb;
+    public double RamTotalGb;
+    public double RamUsedGb;
+}
+
+internal sealed class UserPrefs
+{
+    public string theme = "dark";
+    public bool splashEnabled = true;
+    public string closeBehavior = "ask";
+}
+
+internal static class LauncherLogic
+{
+    internal const string InstallerUrl = "https://dl.google.com/dl/cloudsdk/channels/rapid/GoogleCloudSDKInstaller.exe";
+    internal static readonly string AppDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ComfyOrbit");
+    internal static readonly string PortableConfigPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json");
+    internal static readonly string UserConfigPath = Path.Combine(AppDataDir, "config.json");
+    internal static readonly string GcloudSettingsPath = Path.Combine(AppDataDir, "gcloud-path.txt");
+    internal static readonly string PrefsPath = Path.Combine(AppDataDir, "preferences.json");
+
+    static readonly string[] ValidStates = { "RUNNING", "TERMINATED", "PROVISIONING", "STAGING", "STOPPING", "SUSPENDING", "SUSPENDED", "REPAIRING" };
+
+    internal static string ActiveConfigPath
+    {
+        get { return File.Exists(PortableConfigPath) ? PortableConfigPath : UserConfigPath; }
+    }
+
+    internal static LauncherConfig LoadConfig()
+    {
+        foreach (var path in new[] { PortableConfigPath, UserConfigPath })
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    var raw = File.ReadAllText(path, Encoding.UTF8);
+                    var cfg = new JavaScriptSerializer().Deserialize<LauncherConfig>(raw);
+                    if (cfg != null)
+                    {
+                        cfg.Normalize();
+                        return cfg;
+                    }
+                }
+            }
+            catch { }
+        }
+        return new LauncherConfig();
+    }
+
+    internal static void SaveConfig(LauncherConfig cfg)
+    {
+        cfg.Normalize();
+        var path = ActiveConfigPath;
+        var dir = Path.GetDirectoryName(path);
+        if (!String.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllText(path, new JavaScriptSerializer().Serialize(cfg), new UTF8Encoding(false));
+    }
+
+    internal static bool ValidCloud(string p)
+    {
+        return !String.IsNullOrEmpty(p) && File.Exists(p) && String.Equals(Path.GetFileName(p), "gcloud.cmd", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static string FindCloud()
+    {
+        try
+        {
+            if (File.Exists(GcloudSettingsPath))
+            {
+                var saved = File.ReadAllText(GcloudSettingsPath, Encoding.UTF8).Trim().Trim('\uFEFF');
+                if (ValidCloud(saved)) return saved;
+            }
+        }
+        catch { }
+
+        try
+        {
+            var sibling = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"GoogleCloudSDK\google-cloud-sdk\bin\gcloud.cmd");
+            if (ValidCloud(sibling)) return sibling;
+        }
+        catch { }
+
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var candidates = new[]
+        {
+            Path.Combine(local, @"Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd"),
+            Path.Combine(pf, @"Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @"google-cloud-sdk\bin\gcloud.cmd")
+        };
+        foreach (var p in candidates)
+        {
+            try { if (ValidCloud(p)) return p; } catch { }
+        }
+
+        foreach (var raw in new[] { Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User) })
+        {
+            foreach (var dir in (raw ?? "").Split(';'))
+            {
+                try
+                {
+                    var trimmed = dir.Trim().Trim('"');
+                    if (String.IsNullOrEmpty(trimmed)) continue;
+                    var p = Path.Combine(trimmed, "gcloud.cmd");
+                    if (ValidCloud(p)) return p;
+                }
+                catch { }
+            }
+        }
+        return null;
+    }
+
+    internal static UserPrefs LoadPrefs()
+    {
+        try
+        {
+            if (File.Exists(PrefsPath))
+            {
+                var raw = File.ReadAllText(PrefsPath, Encoding.UTF8);
+                var p = new JavaScriptSerializer().Deserialize<UserPrefs>(raw);
+                if (p != null)
+                {
+                    if (p.theme != "light" && p.theme != "dark") p.theme = "dark";
+                    if (p.closeBehavior != "closeOnly" && p.closeBehavior != "ask") p.closeBehavior = "ask";
+                    return p;
+                }
+            }
+        }
+        catch { }
+        return new UserPrefs();
+    }
+
+    internal static void SavePrefs(UserPrefs prefs)
+    {
+        try
+        {
+            Directory.CreateDirectory(AppDataDir);
+            File.WriteAllText(PrefsPath, new JavaScriptSerializer().Serialize(prefs), new UTF8Encoding(false));
+        }
+        catch { }
+    }
+
+    internal static string VisibleCommand(string path, string args) { return "/d /s /k \"\"" + path + "\" " + args + "\""; }
+    internal static string HiddenCommand(string path, string args) { return "/d /s /c \"\"" + path + "\" " + args + "\""; }
+    internal static string CommonArgs(LauncherConfig cfg) { return " --project=" + cfg.projectId + " --zone=" + cfg.zone + " --quiet"; }
+    internal static string Quote(string s) { return "\"" + s + "\""; }
+
+    internal static string BuildSetSchedulingArgs(LauncherConfig cfg, int hours)
+    {
+        if (hours < 0 || hours > 24)
+            throw new ArgumentOutOfRangeException("hours", "自动关机时长须为 0（不限时）或 1–24 小时。");
+        string tail = hours == 0 ? "--clear-max-run-duration" : "--max-run-duration=" + hours + "h";
+        string modelFlags = String.Equals(cfg.provisioningModel, "SPOT", StringComparison.OrdinalIgnoreCase)
+            ? "--provisioning-model=SPOT --maintenance-policy=TERMINATE --no-restart-on-failure "
+            : "";
+        return "compute instances set-scheduling " + cfg.instanceName + CommonArgs(cfg)
+            + " " + modelFlags + "--instance-termination-action=STOP " + tail;
+    }
+
+    internal static string SshArgs(LauncherConfig cfg, string ip)
+    {
+        return "-N -T -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -o HostKeyAlias="
+            + cfg.instanceName
+            + " -o " + Quote("UserKnownHostsFile=" + cfg.knownHostsPath.Replace('\\', '/'))
+            + " -o IdentitiesOnly=yes -i " + Quote(cfg.sshKeyPath.Replace('\\', '/'))
+            + " -L 127.0.0.1:" + cfg.localPort + ":127.0.0.1:" + cfg.remotePort
+            + " " + cfg.sshUser + "@" + ip;
+    }
+
+    internal static string TrimLog(string s)
+    {
+        s = (s ?? "").Trim();
+        return s.Length > 800 ? s.Substring(s.Length - 800) : s;
+    }
+
+    internal static VmInfo ParseVm(string raw)
+    {
+        var text = (raw ?? "").Trim();
+        if (text.Length == 0) throw new InvalidOperationException("无法读取虚拟机状态。");
+
+        bool hasPipe = text.Contains("|");
+        string[] parts = hasPipe
+            ? text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0].Split('|')
+            : text.Split(new[] { '\t', ' ', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+
+        if (parts.Length == 0) throw new InvalidOperationException("无法读取虚拟机状态。");
+        string state = parts[0].Trim();
+        if (!ValidStates.Contains(state)) throw new InvalidOperationException("未知虚拟机状态：" + state);
+
+        var info = new VmInfo { State = state, MaxRunSeconds = hasPipe ? 0 : 3600 };
+
+        if (parts.Length > 1)
+        {
+            IPAddress ip;
+            var ipRaw = parts[1].Trim();
+            if (ipRaw.Length > 0 && IPAddress.TryParse(ipRaw, out ip) && ip.AddressFamily == AddressFamily.InterNetwork)
+                info.IP = ip.ToString();
+        }
+        if (parts.Length > 2)
+        {
+            var tsRaw = parts[2].Trim();
+            DateTimeOffset dto;
+            if (tsRaw.Length > 0 && DateTimeOffset.TryParse(tsRaw, out dto))
+                info.LastStartUtc = dto.UtcDateTime;
+        }
+        if (parts.Length > 3)
+        {
+            var durRaw = parts[3].Trim();
+            int sec;
+            if (durRaw.Length > 0 && int.TryParse(durRaw, out sec) && sec > 0)
+                info.MaxRunSeconds = sec;
+        }
+        return info;
+    }
+
+    internal static long ToUnixMs(DateTime utc)
+    {
+        var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        return (long)(utc.ToUniversalTime() - epoch).TotalMilliseconds;
+    }
+
+    internal static string CleanGpuName(string raw)
+    {
+        var name = (raw ?? "").Trim();
+        if (name.Length == 0) return "Cloud GPU";
+        int colonIdx = name.IndexOf(':');
+        if (colonIdx > 0 && name.StartsWith("cuda", StringComparison.OrdinalIgnoreCase))
+        {
+            int spIdx = name.IndexOf(' ', colonIdx);
+            if (spIdx > 0 && spIdx + 1 < name.Length)
+                name = name.Substring(spIdx + 1).Trim();
+        }
+        int sepIdx = name.IndexOf(" : ");
+        if (sepIdx > 0) name = name.Substring(0, sepIdx).Trim();
+        return name.Length == 0 ? "Cloud GPU" : name;
+    }
+
+    internal static SystemStatsInfo ParseSystemStats(string json)
+    {
+        var info = new SystemStatsInfo { Connected = false };
+        if (String.IsNullOrWhiteSpace(json)) return info;
+        try
+        {
+            var root = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+            if (root == null || !root.ContainsKey("devices")) return info;
+
+            var devices = root["devices"] as ArrayList;
+            if (devices == null || devices.Count == 0) return info;
+
+            var dev0 = devices[0] as Dictionary<string, object>;
+            if (dev0 == null) return info;
+
+            info.Connected = true;
+            info.GpuName = dev0.ContainsKey("name") ? CleanGpuName(Convert.ToString(dev0["name"])) : "Cloud GPU";
+
+            const double GiB = 1024.0 * 1024.0 * 1024.0;
+            double vTotal = GetDouble(dev0, "vram_total");
+            double vFree = GetDouble(dev0, "vram_free");
+            if (vTotal > 0)
+            {
+                info.VramTotalGb = vTotal / GiB;
+                info.VramUsedGb = Math.Max(0, (vTotal - vFree) / GiB);
+            }
+
+            if (root.ContainsKey("system"))
+            {
+                var sys = root["system"] as Dictionary<string, object>;
+                if (sys != null)
+                {
+                    double rTotal = GetDouble(sys, "ram_total");
+                    double rFree = GetDouble(sys, "ram_free");
+                    if (rTotal > 0)
+                    {
+                        info.RamTotalGb = rTotal / GiB;
+                        info.RamUsedGb = Math.Max(0, (rTotal - rFree) / GiB);
+                    }
+                }
+            }
+            return info;
+        }
+        catch
+        {
+            return new SystemStatsInfo { Connected = false };
+        }
+    }
+
+    static double GetDouble(Dictionary<string, object> dict, string key)
+    {
+        if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return 0;
+        try { return Convert.ToDouble(dict[key]); } catch { return 0; }
+    }
+
+    internal static bool PortInUse(int port)
+    {
+        try
+        {
+            using (var c = new TcpClient())
+            {
+                var a = c.BeginConnect("127.0.0.1", port, null, null);
+                if (!a.AsyncWaitHandle.WaitOne(250)) return false;
+                c.EndConnect(a);
+                return true;
+            }
+        }
+        catch { return false; }
+    }
+
+    internal static SystemStatsInfo FetchSystemStatsSync(string uiUrl, int timeoutMs = 1800)
+    {
+        try
+        {
+            var req = (HttpWebRequest)WebRequest.Create(uiUrl + "system_stats");
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.Proxy = null;
+            using (var res = (HttpWebResponse)req.GetResponse())
+            {
+                if (res.StatusCode != HttpStatusCode.OK) return new SystemStatsInfo { Connected = false };
+                using (var reader = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
+                    return ParseSystemStats(reader.ReadToEnd());
+            }
+        }
+        catch
+        {
+            return new SystemStatsInfo { Connected = false };
+        }
+    }
+
+    internal static string ReadEmbeddedUi()
+    {
+        var asm = Assembly.GetExecutingAssembly();
+        using (var s = asm.GetManifestResourceStream("ComfyOrbit.ui.html"))
+        {
+            if (s == null) throw new InvalidOperationException("缺少嵌入资源 ComfyOrbit.ui.html");
+            using (var r = new StreamReader(s, Encoding.UTF8))
+                return r.ReadToEnd();
+        }
+    }
+
+    internal static void CheckSelf()
+    {
+        var v1 = ParseVm("RUNNING|198.51.100.10|2026-12-25T10:00:00.000-08:00|3600");
+        if (v1.State != "RUNNING" || v1.IP != "198.51.100.10" || !v1.LastStartUtc.HasValue || v1.MaxRunSeconds != 3600)
+            throw new Exception("ParseVm pipe format failed");
+
+        var v2 = ParseVm("RUNNING\t198.51.100.10");
+        if (v2.State != "RUNNING" || v2.IP != "198.51.100.10" || v2.MaxRunSeconds != 3600)
+            throw new Exception("ParseVm legacy format failed");
+
+        var v3 = ParseVm("TERMINATED|||14400");
+        if (v3.State != "TERMINATED" || v3.IP != null || v3.MaxRunSeconds != 14400)
+            throw new Exception("ParseVm 14400 failed");
+
+        var v4 = ParseVm("TERMINATED|||");
+        if (v4.MaxRunSeconds != 0)
+            throw new Exception("ParseVm unlimited failed");
+
+        var cfg = new LauncherConfig
+        {
+            projectId = "demo-gcp-project",
+            zone = "asia-northeast1-c",
+            instanceName = "comfyui-demo",
+            sshUser = "demo-user",
+            sshKeyPath = @"C:\keys\demo_key",
+            knownHostsPath = @"C:\keys\demo_known_hosts",
+            localPort = 18188,
+            remotePort = 8188,
+            provisioningModel = "SPOT"
+        };
+
+        var ssh = SshArgs(cfg, "198.51.100.10");
+        if (!ssh.Contains("StrictHostKeyChecking=yes") || !ssh.Contains("127.0.0.1:18188:127.0.0.1:8188") || !ssh.Contains("HostKeyAlias=comfyui-demo"))
+            throw new Exception("SshArgs security check failed");
+
+        var sched4 = BuildSetSchedulingArgs(cfg, 4);
+        if (!sched4.Contains("--provisioning-model=SPOT") || !sched4.Contains("--instance-termination-action=STOP") || !sched4.Contains("--max-run-duration=4h") || sched4.Contains("DELETE"))
+            throw new Exception("BuildSetSchedulingArgs(4) failed");
+
+        var sched0 = BuildSetSchedulingArgs(cfg, 0);
+        if (!sched0.Contains("--clear-max-run-duration") || !sched0.Contains("--provisioning-model=SPOT"))
+            throw new Exception("BuildSetSchedulingArgs(0) failed");
+
+        var stL4 = ParseSystemStats("{\"system\":{\"ram_total\":17179869184,\"ram_free\":10737418240},\"devices\":[{\"name\":\"cuda:0 NVIDIA L4 : cudaMallocAsync\",\"vram_total\":24152899584,\"vram_free\":12076449792}]}");
+        if (!stL4.Connected || stL4.GpuName != "NVIDIA L4" || Math.Abs(stL4.VramUsedGb - 11.24) > 0.1 || Math.Abs(stL4.RamUsedGb - 6.0) > 0.1)
+            throw new Exception("ParseSystemStats L4 failed");
+
+        var stA100 = ParseSystemStats("{\"devices\":[{\"name\":\"cuda:0 NVIDIA A100-SXM4-40GB\",\"vram_total\":42949672960,\"vram_free\":21474836480}]}");
+        if (!stA100.Connected || stA100.GpuName != "NVIDIA A100-SXM4-40GB")
+            throw new Exception("ParseSystemStats A100 failed");
+
+        if (!HiddenCommand(@"C:\Google Cloud SDK\bin\gcloud.cmd", "compute instances describe test").StartsWith("/d /s /c"))
+            throw new Exception("HiddenCommand check failed");
+
+        var html = ReadEmbeddedUi();
+        if (html.Length < 4000 || !html.Contains("ComfyOrbit"))
+            throw new Exception("Embedded UI resource check failed");
+    }
+}
+
+internal sealed class LauncherForm : Form
+{
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    [DllImport("dwmapi.dll")]
+    static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS pMarInset);
+    [DllImport("user32.dll")]
+    static extern bool ReleaseCapture();
+    [DllImport("user32.dll")]
+    static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MARGINS { public int cxLeftWidth, cxRightWidth, cyTopHeight, cyBottomHeight; }
+
+    readonly WebView2 webView = new WebView2();
+    readonly List<Dictionary<string, object>> logBuffer = new List<Dictionary<string, object>>();
+    readonly StringBuilder sshError = new StringBuilder();
+    readonly System.Windows.Forms.Timer pollTimer = new System.Windows.Forms.Timer();
+    readonly System.Windows.Forms.Timer exitFallbackTimer = new System.Windows.Forms.Timer();
+
+    readonly bool isPreview;
+    readonly string previewOutPath;
+    readonly UserPrefs prefs;
+    LauncherConfig config;
+
+    string gcloud;
+    string currentUiState = "unknown";
+    string currentTitle = "正在检查状态…";
+    string currentSub = "读取云端 GPU 虚拟机实时状态，不会触发开机费用。";
+    int currentStep;
+    int currentProgress;
+    long? runningSinceMs;
+    int maxRunSeconds = 3600;
+    volatile bool busy;
+    volatile bool mayBeRunning;
+    volatile bool tunnelConnected;
+    volatile bool webReady;
+    bool exiting;
+    bool allowClose;
+    bool finishStarted;
+    bool statsInFlight;
+    Process tunnel;
+    readonly object tunnelLock = new object();
+
+    public LauncherForm(bool preview, string previewOutPath, string previewTheme)
+    {
+        this.isPreview = preview;
+        this.previewOutPath = previewOutPath;
+        this.prefs = LauncherLogic.LoadPrefs();
+        this.config = LauncherLogic.LoadConfig();
+
+        if (preview)
+        {
+            if (previewTheme == "dark" || previewTheme == "light")
+                this.prefs.theme = previewTheme;
+            this.config = new LauncherConfig
+            {
+                projectId = "demo-gcp-project",
+                zone = "asia-northeast1-c",
+                instanceName = "comfyui-spot-demo",
+                sshUser = "demo-user",
+                sshKeyPath = @"C:\Users\demo\.ssh\comfyui_tunnel_key",
+                knownHostsPath = @"C:\Users\demo\.ssh\comfyui_known_hosts",
+                localPort = 18188,
+                remotePort = 8188,
+                gpuLabel = "NVIDIA L4 · 24 GB",
+                regionLabel = "L4",
+                hourlyCostUsd = 0.52,
+                billingAccountId = "",
+                provisioningModel = "SPOT"
+            };
+        }
+
+        var bgColor = prefs.theme == "light" ? Color.FromArgb(244, 244, 246) : Color.FromArgb(9, 9, 11);
+
+        float dpiScale = 1f;
+        try
+        {
+            using (var g = Graphics.FromHwnd(IntPtr.Zero))
+                dpiScale = Math.Max(1f, g.DpiX / 96f);
+        }
+        catch { }
+
+        Text = "ComfyOrbit";
+        StartPosition = FormStartPosition.CenterScreen;
+        FormBorderStyle = FormBorderStyle.None;
+        MaximizeBox = false;
+        MinimizeBox = true;
+        AutoScaleMode = AutoScaleMode.None;
+        ClientSize = new Size((int)Math.Round(520 * dpiScale), (int)Math.Round(618 * dpiScale));
+        BackColor = bgColor;
+        DoubleBuffered = true;
+        if (preview) ShowInTaskbar = false;
+        try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+        webView.Dock = DockStyle.Fill;
+        webView.DefaultBackgroundColor = bgColor;
+        Controls.Add(webView);
+
+        gcloud = LauncherLogic.FindCloud();
+
+        pollTimer.Interval = 4000;
+        pollTimer.Tick += delegate { PollStatsAsync(); };
+
+        exitFallbackTimer.Interval = 220;
+        exitFallbackTimer.Tick += delegate
+        {
+            exitFallbackTimer.Stop();
+            FinishExitAsync();
+        };
+
+        FormClosing += HandleClosing;
+        Load += async delegate { await InitWebViewAsync(); };
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        try
+        {
+            int round = 2;
+            DwmSetWindowAttribute(Handle, 33, ref round, sizeof(int));
+            int dark = prefs.theme == "dark" ? 1 : 0;
+            DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+            var m = new MARGINS { cxLeftWidth = 0, cxRightWidth = 0, cyTopHeight = 0, cyBottomHeight = 1 };
+            DwmExtendFrameIntoClientArea(Handle, ref m);
+        }
+        catch { }
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.Style |= 0x20000;
+            cp.ClassStyle |= 0x20000;
+            return cp;
+        }
+    }
+
+    async Task InitWebViewAsync()
+    {
+        try
+        {
+            var loaderDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "webview2");
+            try { CoreWebView2Environment.SetLoaderDllFolderPath(loaderDir); } catch { }
+
+            var userDataDir = Path.Combine(LauncherLogic.AppDataDir, "WebView2Data");
+            Directory.CreateDirectory(userDataDir);
+
+            var env = await CoreWebView2Environment.CreateAsync(null, userDataDir);
+            await webView.EnsureCoreWebView2Async(env);
+
+            var core = webView.CoreWebView2;
+            core.Settings.AreDefaultContextMenusEnabled = false;
+            core.Settings.AreDevToolsEnabled = false;
+            core.Settings.IsZoomControlEnabled = false;
+            core.Settings.IsStatusBarEnabled = false;
+            core.Settings.AreBrowserAcceleratorKeysEnabled = false;
+
+            core.WebMessageReceived += OnWebMessage;
+
+            var html = LauncherLogic.ReadEmbeddedUi();
+            if (isPreview)
+                html = html.Replace("<script>", "<script>window.__PREVIEW_NO_SPLASH__=true;");
+            core.NavigateToString(html);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                "WebView2 界面引擎初始化失败：\n" + ex.Message + "\n\n请确认 webview2 文件夹完整。",
+                "ComfyOrbit",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error
+            );
+            allowClose = true;
+            Close();
+        }
+    }
+
+    void SendToUi(object payload)
+    {
+        try
+        {
+            if (!webReady || IsDisposed || !IsHandleCreated) return;
+            var raw = new JavaScriptSerializer().Serialize(payload);
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    try
+                    {
+                        if (!IsDisposed && webView != null && webView.CoreWebView2 != null)
+                            webView.CoreWebView2.PostWebMessageAsJson(raw);
+                    }
+                    catch { }
+                }));
+            }
+            else if (webView != null && webView.CoreWebView2 != null)
+            {
+                webView.CoreWebView2.PostWebMessageAsJson(raw);
+            }
+        }
+        catch { }
+    }
+
+    void AddLog(string level, string message)
+    {
+        var entry = new Dictionary<string, object>
+        {
+            { "type", "log" },
+            { "level", level },
+            { "time", DateTime.Now.ToString("HH:mm:ss") },
+            { "message", message }
+        };
+        lock (logBuffer)
+        {
+            logBuffer.Add(entry);
+            if (logBuffer.Count > 300) logBuffer.RemoveAt(0);
+        }
+        SendToUi(entry);
+    }
+
+    Dictionary<string, object> ConfigDto()
+    {
+        return new Dictionary<string, object>
+        {
+            { "projectId", config.projectId },
+            { "zone", config.zone },
+            { "instanceName", config.instanceName },
+            { "sshUser", config.sshUser },
+            { "sshKeyPath", config.sshKeyPath },
+            { "knownHostsPath", config.knownHostsPath },
+            { "localPort", config.localPort },
+            { "remotePort", config.remotePort },
+            { "gpuLabel", config.gpuLabel },
+            { "regionLabel", config.regionLabel },
+            { "hourlyCostUsd", config.hourlyCostUsd },
+            { "billingAccountId", config.billingAccountId },
+            { "provisioningModel", config.provisioningModel },
+            { "configured", config.IsConfigured() },
+            { "configPath", LauncherLogic.ActiveConfigPath }
+        };
+    }
+
+    void PushState(string uiState, string title, string sub, bool isBusy, int step, int progress)
+    {
+        currentUiState = uiState;
+        currentTitle = title;
+        currentSub = sub;
+        busy = isBusy;
+        currentStep = step;
+        currentProgress = progress;
+
+        SendToUi(new Dictionary<string, object>
+        {
+            { "type", "state" },
+            { "uiState", uiState },
+            { "title", title },
+            { "sub", sub },
+            { "busy", isBusy },
+            { "step", step },
+            { "progress", progress },
+            { "runningSinceMs", runningSinceMs },
+            { "maxRunSeconds", maxRunSeconds },
+            { "tunnelConnected", tunnelConnected }
+        });
+    }
+
+    void PushSdk()
+    {
+        SendToUi(new Dictionary<string, object>
+        {
+            { "type", "sdk" },
+            { "ready", LauncherLogic.ValidCloud(gcloud) },
+            { "path", gcloud ?? "" }
+        });
+    }
+
+    void OnWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        Dictionary<string, object> msg;
+        try { msg = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(e.WebMessageAsJson); }
+        catch { return; }
+        if (msg == null || !msg.ContainsKey("type")) return;
+        string type = Convert.ToString(msg["type"]);
+
+        switch (type)
+        {
+            case "ready":
+                OnUiReady();
+                break;
+            case "drag":
+                ReleaseCapture();
+                SendMessage(Handle, 0xA1, 0x2, 0);
+                break;
+            case "minimize":
+                WindowState = FormWindowState.Minimized;
+                break;
+            case "requestClose":
+                RequestClose();
+                break;
+            case "forceClose":
+                StartSmoothExit();
+                break;
+            case "exitAnimationDone":
+                exitFallbackTimer.Stop();
+                FinishExitAsync();
+                break;
+            case "refresh":
+                BeginWork(RefreshState);
+                break;
+            case "startConfirmed":
+                int? desiredHours = null;
+                if (msg.ContainsKey("desiredHours") && msg["desiredHours"] != null)
+                {
+                    int dh;
+                    if (int.TryParse(Convert.ToString(msg["desiredHours"]), out dh) && dh >= 0 && dh <= 24)
+                        desiredHours = dh;
+                }
+                BeginWork(delegate { StartVm(desiredHours); });
+                break;
+            case "setDuration":
+                int targetHours = -1;
+                if (msg.ContainsKey("hours") && msg["hours"] != null)
+                    int.TryParse(Convert.ToString(msg["hours"]), out targetHours);
+                if (targetHours < 0 || targetHours > 24)
+                {
+                    SendToUi(new Dictionary<string, object> { { "type", "toast" }, { "message", "时长须为 0–24 小时" } });
+                    break;
+                }
+                BeginWork(delegate { UpdateMaxRunDuration(targetHours); });
+                break;
+            case "stopConfirmed":
+                bool exitAfter = msg.ContainsKey("exitAfter") && Convert.ToBoolean(msg["exitAfter"]);
+                BeginWork(delegate { StopVm(exitAfter); });
+                break;
+            case "openUi":
+                LaunchUrl(config.UiUrl);
+                AddLog("info", "已打开 ComfyUI 网页。");
+                break;
+            case "openCredits":
+                LaunchUrl(config.BillingCreditsUrl);
+                break;
+            case "openConsole":
+                LaunchUrl(config.ConsoleUrl);
+                break;
+            case "login":
+                Login();
+                break;
+            case "chooseCloud":
+                ChooseCloud();
+                break;
+            case "installCloud":
+                LaunchUrl(LauncherLogic.InstallerUrl);
+                break;
+            case "browseFile":
+                BrowseConfigFile(msg.ContainsKey("field") ? Convert.ToString(msg["field"]) : "");
+                break;
+            case "saveConfig":
+                SaveConfigFromUi(msg);
+                break;
+            case "runDiag":
+                RunDiagAsync();
+                break;
+            case "killTunnel":
+                Task.Run(delegate
+                {
+                    StopTunnelSafe();
+                    tunnelConnected = false;
+                    SendToUi(new Dictionary<string, object> { { "type", "stats" }, { "connected", false } });
+                    AddLog("info", "已关闭本程序管理的 SSH 隧道进程。");
+                    RunDiagAsync();
+                });
+                break;
+            case "copyText":
+                try
+                {
+                    var text = msg.ContainsKey("text") ? Convert.ToString(msg["text"]) : "";
+                    var label = msg.ContainsKey("label") ? Convert.ToString(msg["label"]) : "已复制";
+                    if (!String.IsNullOrEmpty(text))
+                    {
+                        Clipboard.SetText(text);
+                        SendToUi(new Dictionary<string, object> { { "type", "toast" }, { "message", label } });
+                    }
+                }
+                catch { }
+                break;
+            case "setPrefs":
+                if (msg.ContainsKey("theme"))
+                {
+                    var t = Convert.ToString(msg["theme"]);
+                    if (t == "dark" || t == "light")
+                    {
+                        prefs.theme = t;
+                        var bg = t == "light" ? Color.FromArgb(244, 244, 246) : Color.FromArgb(9, 9, 11);
+                        BackColor = bg;
+                        webView.DefaultBackgroundColor = bg;
+                        try
+                        {
+                            int dark = t == "dark" ? 1 : 0;
+                            DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+                        }
+                        catch { }
+                    }
+                }
+                if (msg.ContainsKey("splashEnabled"))
+                    prefs.splashEnabled = Convert.ToBoolean(msg["splashEnabled"]);
+                if (msg.ContainsKey("closeBehavior"))
+                    prefs.closeBehavior = Convert.ToString(msg["closeBehavior"]) == "closeOnly" ? "closeOnly" : "ask";
+                LauncherLogic.SavePrefs(prefs);
+                break;
+        }
+    }
+
+    void BrowseConfigFile(string field)
+    {
+        if (field != "sshKeyPath" && field != "knownHostsPath") return;
+        string title = field == "sshKeyPath" ? "选择 SSH 私钥文件" : "选择 known_hosts 主机校验文件";
+        using (var d = new OpenFileDialog { Title = title, Filter = "所有文件|*.*", CheckFileExists = true })
+        {
+            if (d.ShowDialog(this) == DialogResult.OK)
+            {
+                SendToUi(new Dictionary<string, object>
+                {
+                    { "type", "filePicked" },
+                    { "field", field },
+                    { "path", d.FileName }
+                });
+            }
+        }
+    }
+
+    void SaveConfigFromUi(Dictionary<string, object> msg)
+    {
+        try
+        {
+            var next = new LauncherConfig
+            {
+                projectId = GetStr(msg, "projectId"),
+                zone = GetStr(msg, "zone"),
+                instanceName = GetStr(msg, "instanceName"),
+                sshUser = GetStr(msg, "sshUser"),
+                sshKeyPath = GetStr(msg, "sshKeyPath"),
+                knownHostsPath = GetStr(msg, "knownHostsPath"),
+                localPort = GetInt(msg, "localPort", 18188),
+                remotePort = GetInt(msg, "remotePort", 8188),
+                gpuLabel = GetStr(msg, "gpuLabel"),
+                regionLabel = GetStr(msg, "regionLabel"),
+                hourlyCostUsd = GetDouble(msg, "hourlyCostUsd", 0.52),
+                billingAccountId = GetStr(msg, "billingAccountId"),
+                provisioningModel = GetStr(msg, "provisioningModel")
+            };
+            next.Normalize();
+            LauncherLogic.SaveConfig(next);
+            config = next;
+
+            SendToUi(new Dictionary<string, object> { { "type", "config" }, { "config", ConfigDto() } });
+            SendToUi(new Dictionary<string, object> { { "type", "toast" }, { "message", "配置已保存" } });
+            AddLog("ok", "已保存实例配置：" + (config.instanceName.Length > 0 ? config.instanceName : "（未填写实例名）"));
+            RunDiagAsync();
+
+            if (config.IsConfigured() && LauncherLogic.ValidCloud(gcloud) && !busy)
+            {
+                pollTimer.Start();
+                BeginWork(RefreshState);
+            }
+        }
+        catch (Exception ex)
+        {
+            AddLog("error", "保存配置失败：" + ex.Message);
+            SendToUi(new Dictionary<string, object> { { "type", "toast" }, { "message", "保存失败，请检查输入" } });
+        }
+    }
+
+    static string GetStr(Dictionary<string, object> d, string k)
+    {
+        return (d.ContainsKey(k) && d[k] != null) ? Convert.ToString(d[k]) : "";
+    }
+
+    static int GetInt(Dictionary<string, object> d, string k, int fallback)
+    {
+        int v;
+        return (d.ContainsKey(k) && d[k] != null && int.TryParse(Convert.ToString(d[k]), out v)) ? v : fallback;
+    }
+
+    static double GetDouble(Dictionary<string, object> d, string k, double fallback)
+    {
+        double v;
+        return (d.ContainsKey(k) && d[k] != null && double.TryParse(Convert.ToString(d[k]), out v)) ? v : fallback;
+    }
+
+    void OnUiReady()
+    {
+        webReady = true;
+        bool openSettings = false;
+
+        if (isPreview)
+        {
+            currentUiState = "connected";
+            currentTitle = "ComfyUI 已就绪";
+            currentSub = "私有加密通道已连接，点击下方按钮立即进入创作界面。";
+            runningSinceMs = LauncherLogic.ToUnixMs(DateTime.UtcNow.AddMinutes(-14).AddSeconds(-28));
+            maxRunSeconds = 14400;
+            tunnelConnected = true;
+            mayBeRunning = true;
+        }
+        else if (!config.IsConfigured() || gcloud == null)
+        {
+            currentUiState = "unconfigured";
+            currentTitle = gcloud == null ? "首次使用需配置 CLI" : "尚未配置云端实例";
+            currentSub = "请在「设置」页完成 Google Cloud CLI 登录并填写实例信息。";
+            openSettings = true;
+        }
+
+        List<Dictionary<string, object>> logsCopy;
+        lock (logBuffer) { logsCopy = new List<Dictionary<string, object>>(logBuffer); }
+
+        SendToUi(new Dictionary<string, object>
+        {
+            { "type", "init" },
+            { "preview", isPreview },
+            { "openSettings", openSettings },
+            { "config", ConfigDto() },
+            { "prefs", new Dictionary<string, object>
+                {
+                    { "theme", prefs.theme },
+                    { "splashEnabled", prefs.splashEnabled },
+                    { "closeBehavior", prefs.closeBehavior }
+                }
+            },
+            { "sdk", new Dictionary<string, object>
+                {
+                    { "ready", LauncherLogic.ValidCloud(gcloud) },
+                    { "path", gcloud ?? "" }
+                }
+            },
+            { "vm", new Dictionary<string, object>
+                {
+                    { "uiState", currentUiState },
+                    { "title", currentTitle },
+                    { "sub", currentSub },
+                    { "busy", busy },
+                    { "step", currentStep },
+                    { "progress", currentProgress },
+                    { "runningSinceMs", runningSinceMs },
+                    { "maxRunSeconds", maxRunSeconds },
+                    { "tunnelConnected", tunnelConnected }
+                }
+            },
+            { "logs", logsCopy }
+        });
+
+        AddLog("info", "ComfyOrbit 已就绪。尚未执行开机或创建云端资源。");
+
+        if (isPreview)
+        {
+            SendToUi(new Dictionary<string, object>
+            {
+                { "type", "stats" },
+                { "connected", true },
+                { "gpuName", "NVIDIA L4" },
+                { "vramTotalGb", 22.5 },
+                { "vramUsedGb", 14.2 },
+                { "ramTotalGb", 16.0 },
+                { "ramUsedGb", 7.4 }
+            });
+            CapturePreviewLater();
+            return;
+        }
+
+        if (gcloud != null && config.IsConfigured())
+        {
+            pollTimer.Start();
+            BeginWork(RefreshState);
+        }
+    }
+
+    async void CapturePreviewLater()
+    {
+        try
+        {
+            await Task.Delay(750);
+            Directory.CreateDirectory(Path.GetDirectoryName(previewOutPath));
+            using (var fs = File.Create(previewOutPath))
+                await webView.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, fs);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex.ToString());
+        }
+        finally
+        {
+            allowClose = true;
+            Close();
+        }
+    }
+
+    void RequestClose()
+    {
+        if (exiting) return;
+        if (busy)
+        {
+            SendToUi(new Dictionary<string, object> { { "type", "showBusyNotice" } });
+            return;
+        }
+        if ((mayBeRunning || IsTunnelAlive()) && prefs.closeBehavior != "closeOnly")
+        {
+            SendToUi(new Dictionary<string, object> { { "type", "showExitConfirm" } });
+            return;
+        }
+        StartSmoothExit();
+    }
+
+    void StartSmoothExit()
+    {
+        if (exiting) return;
+        exiting = true;
+        pollTimer.Stop();
+        if (webReady && webView.CoreWebView2 != null)
+        {
+            SendToUi(new Dictionary<string, object> { { "type", "playExit" } });
+            exitFallbackTimer.Start();
+        }
+        else
+        {
+            FinishExitAsync();
+        }
+    }
+
+    void FinishExitAsync()
+    {
+        if (finishStarted) return;
+        finishStarted = true;
+        pollTimer.Stop();
+        exitFallbackTimer.Stop();
+        try { Hide(); } catch { }
+
+        Task.Run(delegate
+        {
+            StopTunnelSafe();
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    allowClose = true;
+                    Application.Exit();
+                }));
+            }
+            catch { }
+        });
+    }
+
+    void HandleClosing(object sender, FormClosingEventArgs e)
+    {
+        if (isPreview || allowClose) return;
+        e.Cancel = true;
+        RequestClose();
+    }
+
+    bool IsTunnelAlive()
+    {
+        lock (tunnelLock)
+        {
+            try { return tunnel != null && !tunnel.HasExited; }
+            catch { return false; }
+        }
+    }
+
+    void StartTunnel(string ip)
+    {
+        StopTunnelSafe();
+        lock (sshError) { sshError.Clear(); }
+        var proc = new Process();
+        proc.StartInfo = new ProcessStartInfo("ssh.exe", LauncherLogic.SshArgs(config, ip))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+            RedirectStandardOutput = true
+        };
+        proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+        {
+            if (e.Data != null)
+                lock (sshError) { if (sshError.Length < 4000) sshError.AppendLine(e.Data); }
+        };
+        proc.OutputDataReceived += delegate { };
+        proc.Start();
+        proc.BeginErrorReadLine();
+        proc.BeginOutputReadLine();
+        lock (tunnelLock) { tunnel = proc; }
+    }
+
+    void StopTunnelSafe()
+    {
+        Process p;
+        lock (tunnelLock)
+        {
+            p = tunnel;
+            tunnel = null;
+        }
+        if (p == null) return;
+        try
+        {
+            if (!p.HasExited)
+            {
+                p.Kill();
+                p.WaitForExit(1500);
+            }
+        }
+        catch { }
+        finally
+        {
+            try { p.Dispose(); } catch { }
+        }
+    }
+
+    void PollStatsAsync()
+    {
+        if (isPreview || exiting || busy || statsInFlight) return;
+        if (!mayBeRunning && !IsTunnelAlive() && !tunnelConnected) return;
+        statsInFlight = true;
+        Task.Run(delegate
+        {
+            try
+            {
+                var stats = LauncherLogic.FetchSystemStatsSync(config.UiUrl, 1600);
+                tunnelConnected = stats.Connected;
+                SendToUi(new Dictionary<string, object>
+                {
+                    { "type", "stats" },
+                    { "connected", stats.Connected },
+                    { "gpuName", stats.GpuName ?? config.gpuLabel },
+                    { "vramTotalGb", Math.Round(stats.VramTotalGb, 2) },
+                    { "vramUsedGb", Math.Round(stats.VramUsedGb, 2) },
+                    { "ramTotalGb", Math.Round(stats.RamTotalGb, 2) },
+                    { "ramUsedGb", Math.Round(stats.RamUsedGb, 2) }
+                });
+                if (!busy && currentUiState == "connected" && !stats.Connected)
+                    PushState("running", "已开机，连接已断开", "云端仍在运行计费中，可点击重新建立私有连接。", false, 0, 0);
+                else if (!busy && currentUiState == "running" && stats.Connected)
+                    PushState("connected", "ComfyUI 已就绪", "点击下方按钮即可打开网页开始使用。", false, 0, 100);
+            }
+            catch { }
+            finally { statsInFlight = false; }
+        });
+    }
+
+    void RunDiagAsync()
+    {
+        Task.Run(delegate
+        {
+            var items = new List<Dictionary<string, object>>();
+
+            bool hasCloud = LauncherLogic.ValidCloud(gcloud);
+            items.Add(new Dictionary<string, object>
+            {
+                { "name", "Google Cloud CLI" },
+                { "status", hasCloud ? "ok" : "err" },
+                { "detail", hasCloud ? "已找到 gcloud.cmd" : "未配置路径" }
+            });
+
+            bool hasCfg = config.IsConfigured();
+            items.Add(new Dictionary<string, object>
+            {
+                { "name", "实例配置" },
+                { "status", hasCfg ? "ok" : "warn" },
+                { "detail", hasCfg ? config.instanceName + " (" + config.zone + ")" : "请在下方填写项目 ID 与实例名" }
+            });
+
+            bool hasKey = false;
+            try { hasKey = !String.IsNullOrWhiteSpace(config.sshKeyPath) && File.Exists(config.sshKeyPath); } catch { }
+            items.Add(new Dictionary<string, object>
+            {
+                { "name", "SSH 专用私钥" },
+                { "status", hasKey ? "ok" : "err" },
+                { "detail", hasKey ? "文件存在" : "未配置或文件不存在" }
+            });
+
+            bool hasHosts = false;
+            try { hasHosts = !String.IsNullOrWhiteSpace(config.knownHostsPath) && File.Exists(config.knownHostsPath); } catch { }
+            items.Add(new Dictionary<string, object>
+            {
+                { "name", "主机指纹校验" },
+                { "status", hasHosts ? "ok" : "err" },
+                { "detail", hasHosts ? "known_hosts 正常" : "未配置或文件缺失" }
+            });
+
+            bool portBusy = LauncherLogic.PortInUse(config.localPort);
+            bool ownTunnel = IsTunnelAlive();
+            items.Add(new Dictionary<string, object>
+            {
+                { "name", "本地端口 " + config.localPort },
+                { "status", portBusy ? (ownTunnel ? "ok" : "warn") : "ok" },
+                { "detail", portBusy ? (ownTunnel ? "本程序 SSH 隧道占用中" : "被外部程序或旧连接占用") : "空闲可用" }
+            });
+
+            SendToUi(new Dictionary<string, object>
+            {
+                { "type", "diag" },
+                { "items", items },
+                { "canKillTunnel", ownTunnel }
+            });
+        });
+    }
+
+    static void LaunchUrl(string url)
+    {
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+    }
+
+    bool EnsureReady()
+    {
+        if (!LauncherLogic.ValidCloud(gcloud))
+        {
+            gcloud = LauncherLogic.FindCloud();
+            PushSdk();
+        }
+        if (gcloud == null)
+        {
+            SendToUi(new Dictionary<string, object> { { "type", "openTab" }, { "tab", "settings" } });
+            SendToUi(new Dictionary<string, object>
+            {
+                { "type", "showInfoModal" },
+                { "tone", "amber" },
+                { "title", "尚未找到 Google Cloud CLI" },
+                { "desc", "请在「设置」页点击「官方安装」，安装完成后点「选择路径」或重启启动器。" }
+            });
+            return false;
+        }
+        if (!config.IsConfigured())
+        {
+            SendToUi(new Dictionary<string, object> { { "type", "openTab" }, { "tab", "settings" } });
+            SendToUi(new Dictionary<string, object>
+            {
+                { "type", "showInfoModal" },
+                { "tone", "amber" },
+                { "title", "请先填写实例配置" },
+                { "desc", "请在「设置」页填写 Google Cloud 项目 ID、可用区、实例名和 SSH 用户名后点击「保存配置」。" }
+            });
+            return false;
+        }
+        return true;
+    }
+
+    void Login()
+    {
+        if (!LauncherLogic.ValidCloud(gcloud))
+        {
+            gcloud = LauncherLogic.FindCloud();
+            PushSdk();
+        }
+        if (gcloud == null)
+        {
+            SendToUi(new Dictionary<string, object>
+            {
+                { "type", "showInfoModal" },
+                { "tone", "amber" },
+                { "title", "尚未找到 Google Cloud CLI" },
+                { "desc", "请先安装 Google Cloud CLI，完成后再点「Google 登录」。" }
+            });
+            return;
+        }
+        Process.Start(new ProcessStartInfo("cmd.exe", LauncherLogic.VisibleCommand(gcloud, "auth login"))
+        {
+            UseShellExecute = true,
+            WindowStyle = ProcessWindowStyle.Normal
+        });
+        AddLog("info", "已打开登录窗口，请在浏览器授权后关闭命令行并点击「刷新」。");
+    }
+
+    void ChooseCloud()
+    {
+        using (var d = new OpenFileDialog { Title = "选择 Google Cloud SDK 的 bin\\gcloud.cmd", Filter = "Google Cloud CLI|gcloud.cmd", CheckFileExists = true })
+        {
+            if (d.ShowDialog(this) == DialogResult.OK && LauncherLogic.ValidCloud(d.FileName))
+            {
+                gcloud = d.FileName;
+                Directory.CreateDirectory(LauncherLogic.AppDataDir);
+                File.WriteAllText(LauncherLogic.GcloudSettingsPath, gcloud, new UTF8Encoding(false));
+                PushSdk();
+                AddLog("ok", "已保存 gcloud 路径：" + gcloud);
+                RunDiagAsync();
+                if (config.IsConfigured()) BeginWork(RefreshState);
+            }
+        }
+    }
+
+    string Gcloud(string args, int timeout = 180000)
+    {
+        if (!LauncherLogic.ValidCloud(gcloud))
+            throw new InvalidOperationException("尚未找到 gcloud.cmd，请先在「设置」中配置。");
+        var p = new Process();
+        p.StartInfo = new ProcessStartInfo("cmd.exe", LauncherLogic.HiddenCommand(gcloud, args))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        using (p)
+        {
+            p.Start();
+            var output = p.StandardOutput.ReadToEndAsync();
+            var err = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(timeout))
+            {
+                try { p.Kill(); } catch { }
+                throw new TimeoutException("Google Cloud 命令超时，请检查网络后点击「刷新」。");
+            }
+            Task.WaitAll(output, err);
+            if (p.ExitCode != 0)
+                throw new InvalidOperationException("Google Cloud 命令失败：" + LauncherLogic.TrimLog(err.Result));
+            return output.Result.Trim();
+        }
+    }
+
+    VmInfo Describe()
+    {
+        var raw = Gcloud("compute instances describe " + config.instanceName + LauncherLogic.CommonArgs(config) + " --format=\"value[separator=|](status,networkInterfaces[0].accessConfigs[0].natIP,lastStartTimestamp,scheduling.maxRunDuration.seconds)\"", 45000);
+        var info = LauncherLogic.ParseVm(raw);
+        mayBeRunning = info.State != "TERMINATED" && info.State != "SUSPENDED";
+        maxRunSeconds = info.MaxRunSeconds;
+
+        if (info.State == "RUNNING")
+        {
+            if (info.LastStartUtc.HasValue)
+                runningSinceMs = LauncherLogic.ToUnixMs(info.LastStartUtc.Value);
+            else if (!runningSinceMs.HasValue)
+                runningSinceMs = LauncherLogic.ToUnixMs(DateTime.UtcNow);
+        }
+        else if (info.State == "TERMINATED" || info.State == "SUSPENDED")
+        {
+            runningSinceMs = null;
+        }
+        return info;
+    }
+
+    void BeginWork(Action action)
+    {
+        if (busy) return;
+        if (!EnsureReady()) return;
+        busy = true;
+        Task.Run(delegate
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                AddLog("error", "错误：" + LauncherLogic.TrimLog(ex.Message));
+                PushState("error", "操作未完成", "请切换到「日志」页查看详情，或重试操作。", false, 0, 0);
+            }
+            finally
+            {
+                busy = false;
+            }
+        });
+    }
+
+    void RefreshState()
+    {
+        PushState("busy", "正在检查状态…", "向 Google Cloud 查询实例状态，不会触发开机。", true, 0, 35);
+        var v = Describe();
+        if (v.State == "RUNNING")
+        {
+            var stats = LauncherLogic.FetchSystemStatsSync(config.UiUrl, 1800);
+            tunnelConnected = stats.Connected;
+            if (stats.Connected)
+            {
+                PushState("connected", "ComfyUI 已就绪", "点击下方按钮即可打开网页开始使用。", false, 0, 100);
+                SendToUi(new Dictionary<string, object>
+                {
+                    { "type", "stats" },
+                    { "connected", true },
+                    { "gpuName", stats.GpuName ?? config.gpuLabel },
+                    { "vramTotalGb", Math.Round(stats.VramTotalGb, 2) },
+                    { "vramUsedGb", Math.Round(stats.VramUsedGb, 2) },
+                    { "ramTotalGb", Math.Round(stats.RamTotalGb, 2) },
+                    { "ramUsedGb", Math.Round(stats.RamUsedGb, 2) }
+                });
+            }
+            else
+            {
+                PushState("running", "已开机，等待连接", "云端已运行中，点击下方按钮建立私有隧道。", false, 0, 0);
+            }
+            AddLog("ok", "状态：RUNNING" + (v.IP == null ? "" : "（动态 IP 已就绪）"));
+        }
+        else if (v.State == "TERMINATED" || v.State == "SUSPENDED")
+        {
+            tunnelConnected = false;
+            PushState("stopped", "云服务器已停止", "现在不扣 GPU 费用，点击下方按钮即可一键开机。", false, 0, 0);
+            AddLog("info", "状态：" + v.State + "（未产生计算费用）");
+        }
+        else
+        {
+            tunnelConnected = false;
+            PushState("running", "状态：" + v.State, "云端正在切换状态，稍等片刻再点「刷新」。", false, 0, 0);
+            AddLog("warn", "状态：" + v.State);
+        }
+    }
+
+    static string FormatDurationLabel(int hours)
+    {
+        return hours == 0 ? "不限时（需手动关机）" : hours + " 小时";
+    }
+
+    void UpdateMaxRunDuration(int hours)
+    {
+        PushState("busy", "正在更新自动关机时长…", "仅修改云端保护策略，不会启动虚拟机。", true, 0, 45);
+        var v = Describe();
+        if (v.State != "TERMINATED")
+        {
+            var uiState = tunnelConnected ? "connected" : "running";
+            PushState(uiState, "请先停止虚拟机", "Google Cloud 要求在关机状态下才能修改自动停机时长。", false, 0, 0);
+            AddLog("warn", "修改自动关机时长被拒绝：当前状态为 " + v.State + "，请先停止虚拟机。");
+            SendToUi(new Dictionary<string, object>
+            {
+                { "type", "showInfoModal" },
+                { "tone", "amber" },
+                { "title", "需要关机后才能修改" },
+                { "desc", "Google Cloud 限制必须在实例已停止（TERMINATED）状态下修改自动关机时长。\n\n请先点击「停止虚拟机」，再回来调整时长。" }
+            });
+            return;
+        }
+
+        Gcloud(LauncherLogic.BuildSetSchedulingArgs(config, hours), 60000);
+        var verified = Describe();
+        maxRunSeconds = verified.MaxRunSeconds;
+        var label = verified.MaxRunSeconds == 0
+            ? "不限时（需手动关机）"
+            : (verified.MaxRunSeconds % 3600 == 0
+                ? (verified.MaxRunSeconds / 3600) + " 小时"
+                : Math.Round(verified.MaxRunSeconds / 60.0) + " 分钟");
+
+        PushState("stopped", "云服务器已停止", "自动关机保护已设为：" + label + "。现在不扣 GPU 费用。", false, 0, 0);
+        AddLog("ok", "已更新云端自动关机时长：" + label + "（停机不删盘）。");
+        SendToUi(new Dictionary<string, object>
+        {
+            { "type", "toast" },
+            { "message", "已设为 " + (hours == 0 ? "不限时" : hours + " 小时自动关机") }
+        });
+    }
+
+    void StartVm(int? desiredHours)
+    {
+        if (String.IsNullOrWhiteSpace(config.sshKeyPath) || !File.Exists(config.sshKeyPath) ||
+            String.IsNullOrWhiteSpace(config.knownHostsPath) || !File.Exists(config.knownHostsPath))
+            throw new InvalidOperationException("请在「设置」页指定有效的 SSH 私钥与 known_hosts 文件路径。");
+
+        PushState("busy", "1/3 检查虚拟机…", "确认现有云端实例状态，不创建新资源。", true, 1, 18);
+        var v = Describe();
+        if (v.State == "TERMINATED")
+        {
+            if (desiredHours.HasValue && desiredHours.Value * 3600 != v.MaxRunSeconds)
+            {
+                PushState("busy", "1/3 正在调整自动关机时长…", "设置本轮最长运行：" + FormatDurationLabel(desiredHours.Value) + "。", true, 1, 26);
+                Gcloud(LauncherLogic.BuildSetSchedulingArgs(config, desiredHours.Value), 60000);
+                maxRunSeconds = desiredHours.Value * 3600;
+                AddLog("ok", "已更新开机时长限制为：" + FormatDurationLabel(desiredHours.Value));
+            }
+            mayBeRunning = true;
+            runningSinceMs = LauncherLogic.ToUnixMs(DateTime.UtcNow);
+            AddLog("info", "正在启动 " + config.instanceName + " ...");
+            PushState("busy", "1/3 正在开机…", "等待 Google Cloud 分配 GPU 实例，约需 30–60 秒。", true, 1, 36);
+            Gcloud("compute instances start " + config.instanceName + LauncherLogic.CommonArgs(config), 300000);
+        }
+        else if (v.State != "RUNNING" && v.State != "PROVISIONING" && v.State != "STAGING")
+        {
+            throw new InvalidOperationException("当前状态为 " + v.State + "，请稍后再试。");
+        }
+
+        PushState("busy", "2/3 获取动态 IP…", "正在等待虚拟机网络与 SSH 就绪。", true, 2, 62);
+        var until = DateTime.UtcNow.AddSeconds(100);
+        do
+        {
+            v = Describe();
+            if (v.State == "RUNNING" && v.IP != null) break;
+            Thread.Sleep(3000);
+        } while (DateTime.UtcNow < until);
+
+        if (v.State != "RUNNING" || v.IP == null)
+            throw new InvalidOperationException("虚拟机尚未获得可用 IP，请点「刷新」或「停止虚拟机」。");
+
+        var readyStats = LauncherLogic.FetchSystemStatsSync(config.UiUrl, 1600);
+        if (readyStats.Connected)
+        {
+            FinishStarted(readyStats);
+            return;
+        }
+        if (LauncherLogic.PortInUse(config.localPort))
+            throw new InvalidOperationException("本机 " + config.localPort + " 端口被占用，请先关闭旧窗口或旧 SSH 连接。");
+
+        PushState("busy", "3/3 建立私有隧道…", "加密通道已发起，正在等待 ComfyUI 服务响应。", true, 3, 84);
+        until = DateTime.UtcNow.AddSeconds(120);
+        do
+        {
+            if (!IsTunnelAlive())
+            {
+                StartTunnel(v.IP);
+                Thread.Sleep(1800);
+            }
+            var st = LauncherLogic.FetchSystemStatsSync(config.UiUrl, 1800);
+            if (st.Connected)
+            {
+                FinishStarted(st);
+                return;
+            }
+            Thread.Sleep(2000);
+        } while (DateTime.UtcNow < until);
+
+        StopTunnelSafe();
+        string err;
+        lock (sshError) { err = LauncherLogic.TrimLog(sshError.ToString()); }
+        throw new InvalidOperationException("连接超时，实例可能仍在运行。" + (err.Length > 0 ? " SSH: " + err : ""));
+    }
+
+    void FinishStarted(SystemStatsInfo stats)
+    {
+        mayBeRunning = true;
+        tunnelConnected = true;
+        if (!runningSinceMs.HasValue)
+            runningSinceMs = LauncherLogic.ToUnixMs(DateTime.UtcNow);
+
+        PushState("connected", "ComfyUI 已就绪", "浏览器已打开 · 用完记得回来点「停止虚拟机」。", false, 0, 100);
+        SendToUi(new Dictionary<string, object>
+        {
+            { "type", "stats" },
+            { "connected", true },
+            { "gpuName", stats.GpuName ?? config.gpuLabel },
+            { "vramTotalGb", Math.Round(stats.VramTotalGb, 2) },
+            { "vramUsedGb", Math.Round(stats.VramUsedGb, 2) },
+            { "ramTotalGb", Math.Round(stats.RamTotalGb, 2) },
+            { "ramUsedGb", Math.Round(stats.RamUsedGb, 2) }
+        });
+        AddLog("ok", "私有 SSH 隧道已就绪，正在打开浏览器。");
+        LaunchUrl(config.UiUrl);
+    }
+
+    void StopVm(bool exitAfter)
+    {
+        PushState("busy", "正在停止虚拟机…", "等待 Google Cloud 确认关机（TERMINATED），请稍候。", true, 0, 55);
+        AddLog("info", "正在请求停止实例 " + config.instanceName + " ...");
+        var v = Describe();
+        if (v.State != "TERMINATED")
+            Gcloud("compute instances stop " + config.instanceName + LauncherLogic.CommonArgs(config), 300000);
+        v = Describe();
+        if (v.State != "TERMINATED")
+            throw new InvalidOperationException("停止尚未确认，当前状态为 " + v.State + "，请点「刷新」。");
+
+        StopTunnelSafe();
+        mayBeRunning = false;
+        tunnelConnected = false;
+        runningSinceMs = null;
+        PushState("stopped", "云服务器已停止", "已确认关机，不再产生 GPU/CPU 计算费用。", false, 0, 0);
+        AddLog("ok", "Google Cloud 已确认实例 TERMINATED。");
+
+        if (exitAfter)
+        {
+            try
+            {
+                if (!IsDisposed && IsHandleCreated)
+                    BeginInvoke(new Action(StartSmoothExit));
+            }
+            catch { }
+        }
+    }
+}

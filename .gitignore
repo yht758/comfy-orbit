@@ -1,0 +1,26 @@
+# Build outputs & downloaded SDK binaries
+dist/
+webview2/
+*.exe
+*.dll
+*.ico
+*.zip
+*.nupkg
+*.pdb
+
+# Local user configuration & secrets (NEVER commit)
+config.json
+gcloud-path.txt
+preferences.json
+*known_hosts*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+*.log
+
+# IDE / OS
+.vs/
+.vscode/
+Thumbs.db
+.DS_Store
