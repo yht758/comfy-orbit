@@ -1,5 +1,7 @@
 ﻿param(
-    [string]$WebView2Version = "1.0.2535.41"
+    [string]$WebView2Version = "1.0.2535.41",
+    [switch]$PackageZip,
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -85,11 +87,35 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Remove-Item $icoPath -Force -ErrorAction SilentlyContinue
 
 Copy-Item (Join-Path $root "config.example.json") (Join-Path $dist "config.example.json") -Force
+Copy-Item (Join-Path $root "LICENSE") (Join-Path $dist "LICENSE") -Force
 
 Write-Host "运行内置自检 (--self-test) ..."
 $p = Start-Process -FilePath $outExe -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
 if ($p.ExitCode -ne 0) {
     throw "自检失败，退出码：$($p.ExitCode)"
+}
+
+if ($PackageZip) {
+    $zipName = if ([string]::IsNullOrWhiteSpace($Version)) { "ComfyOrbit-win-x64.zip" } else { "ComfyOrbit-$Version-win-x64.zip" }
+    $zipOut = Join-Path $dist $zipName
+    $shaOut = Join-Path $dist "SHA256SUMS.txt"
+    $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("comfyorbit_pkg_" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path (Join-Path $stage "webview2") | Out-Null
+    try {
+        Copy-Item $outExe $stage -Force
+        Copy-Item (Join-Path $dist "config.example.json") $stage -Force
+        Copy-Item (Join-Path $dist "LICENSE") $stage -Force
+        Copy-Item $coreDll,$winFormsDll,$loaderDll (Join-Path $stage "webview2") -Force
+        if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
+        Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipOut -Force
+        $hash = (Get-FileHash -Path $zipOut -Algorithm SHA256).Hash.ToLowerInvariant()
+        [System.IO.File]::WriteAllText($shaOut, "$hash  $zipName`n", (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "已打包 Release ZIP：$zipOut"
+        Write-Host "SHA256：$hash"
+    }
+    finally {
+        Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Host "构建成功：$outExe"
