@@ -60,6 +60,7 @@
 
 - **一键全自动生命周期**：点击开机后自动完成 `实例启动 → 等待动态 IP → 建立私有 SSH 隧道 → 检测 /system_stats → 打开浏览器` 全流程，停机时二次确认 `TERMINATED` 才视为真正关机。
 - **可调自动关机保护**：提供 `1h / 2h / 4h / 6h / 8h / 12h / 24h / 不限时` 快捷胶囊与自定义 `1–24` 整数小时输入；支持在**开机确认框内直接改时长**（开机前自动写入云端再启动）。强制锁定 `--instance-termination-action=STOP`，**绝不删除磁盘**。
+- **按需换规格 & Spot 缺货自动换区** *(v1.1.0)*：支持关机态原地秒切单卡 L4 规格（`g2-standard-4/8/12/16`）与 `SPOT` ↔ `STANDARD` 按需模式；开机遇到 `stockout` 缺货时自动弹窗，可一键通过临时机器镜像**无损迁移至同区域有货可用区**（新实例 `RUNNING` 后才释放旧实例并自动删除临时镜像），或原地切按需版立即启动。
 - **实时 GPU 遥测与费用估算**：直接读取 GCP `lastStartTimestamp` 与 `maxRunDuration` 计算真实已运行时长与停机倒计时（重启程序不丢计时）；支持 L4 / T4 / A100 等任意 CUDA 显卡的显存与内存占用进度条，并按配置单价实时估算本次费用。
 - **全图形化配置与环境体检**：无需改代码即可在「设置」页编辑项目、实例、可用区、SSH 用户、密钥路径、端口、单价及 `SPOT` / `STANDARD` 模式；内置 5 项环境体检（CLI、实例配置、私钥、`known_hosts`、端口占用）与一键释放残留隧道。
 - **克制且精致的视觉动效**：内置品牌光束启动动画（可点击跳过或在设置中关闭）、深浅双主题记忆、Border Beam 状态流光边框、Shimmer 主按钮、分段滑动导航、内置毛玻璃弹窗与彩色分级日志终端。
@@ -105,11 +106,11 @@ flowchart LR
 4. **SSH 材料**：本机已准备好 SSH 私钥和对应的 `known_hosts` 校验文件（强烈建议使用无 shell 权限的受限转发密钥，参考下方折叠说明）。
 
 ### 方式一：下载开箱即用版（推荐）
-1. 前往 [**Releases**](https://github.com/yht758/comfy-orbit/releases/latest) 下载 `ComfyOrbit-v1.0.0-win-x64.zip`。
+1. 前往 [**Releases**](https://github.com/yht758/comfy-orbit/releases/latest) 下载 `ComfyOrbit-v1.1.0-win-x64.zip`。
 2. 解压到任意英文或中文目录（建议 D 盘），双击运行 `ComfyOrbit.exe`。
 3. 可选：使用 `SHA256SUMS.txt` 校验压缩包完整性：
    ```powershell
-   Get-FileHash .\ComfyOrbit-v1.0.0-win-x64.zip -Algorithm SHA256
+   Get-FileHash .\ComfyOrbit-v1.1.0-win-x64.zip -Algorithm SHA256
    ```
 
 ### 方式二：从源码一键构建
@@ -138,6 +139,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 | `projectId` | `string` | `""` | Google Cloud 项目 ID（必填） |
 | `zone` | `string` | `"asia-northeast1-c"` | 实例所在可用区（必填） |
 | `instanceName` | `string` | `""` | Compute Engine 实例名（必填） |
+| `machineType` | `string` | `"g2-standard-4"` | 当前机型规格（支持在「换配置」中切换 `g2-standard-4/8/12/16`） |
 | `sshUser` | `string` | `""` | 云端 SSH 用户名（必填） |
 | `sshKeyPath` | `string` | `""` | 本机 SSH 私钥绝对路径 |
 | `knownHostsPath` | `string` | `""` | 本机 `known_hosts` 校验文件绝对路径 |

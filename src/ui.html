@@ -494,6 +494,13 @@
   .dur-cost-note { margin-top: 8px; font-size: 11px; line-height: 1.45; color: var(--text-muted); padding: 6px 8px; border-radius: 8px; background: var(--seg-bg); }
   .dur-cost-note.warn { background: var(--amber-soft); color: var(--amber-text); }
 
+  .spec-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .spec-sel { width: 100%; height: 32px; padding: 0 9px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); font-family: var(--font-mono); font-size: 11px; outline: none; cursor: pointer; }
+  .spec-sel option { background: #141418; color: #fafafa; }
+  html[data-theme="light"] .spec-sel option { background: #ffffff; color: #18181b; }
+  .spec-btn-row { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+  .spec-divider { height: 1px; background: var(--border); margin: 11px 0 9px; }
+
   .toast { position: fixed; left: 50%; bottom: 18px; transform: translate(-50%, 16px); z-index: 120; padding: 7px 14px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--primary-bg); color: var(--primary-fg); box-shadow: 0 10px 28px rgba(0,0,0,0.3); opacity: 0; pointer-events: none; transition: opacity 0.2s ease, transform 0.24s var(--ease-spring); }
   .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
@@ -611,6 +618,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
               显卡 · 显存
             </span>
+            <button class="bento-link" id="btnEditSpec" type="button">换配置</button>
           </div>
           <div class="bento-val" id="vramVal">Cloud GPU</div>
           <div class="meter"><div class="meter-fill" id="vramBar"></div></div>
@@ -817,6 +825,13 @@
           </div>
           <div class="pref-row">
             <div>
+              <div class="pref-label">实例规格与可用区</div>
+              <div class="pref-desc" id="settingsSpecText">g2-standard-4 · SPOT · asia-northeast1-c</div>
+            </div>
+            <button class="btn-sm" id="btnSettingsSpec" type="button" style="height:28px;padding:0 10px;font-size:11.5px">换配置</button>
+          </div>
+          <div class="pref-row">
+            <div>
               <div class="pref-label">深色外观</div>
               <div class="pref-desc">黑曜石暗色 / 极简瓷白主题</div>
             </div>
@@ -879,6 +894,12 @@
   'use strict';
 
   const UsdToCny = 7.25;
+  const MachinePrices = {
+    'g2-standard-4': { SPOT: 0.52, STANDARD: 0.85, ram: '16G' },
+    'g2-standard-8': { SPOT: 0.64, STANDARD: 1.08, ram: '32G' },
+    'g2-standard-12': { SPOT: 0.77, STANDARD: 1.30, ram: '48G' },
+    'g2-standard-16': { SPOT: 0.89, STANDARD: 1.53, ram: '64G' }
+  };
 
   const state = {
     tab: 'dashboard',
@@ -886,6 +907,7 @@
     busy: false,
     runningSinceMs: null,
     maxRunSeconds: 3600,
+    availableZones: [],
     tunnelConnected: false,
     theme: 'dark',
     splashEnabled: true,
@@ -896,6 +918,7 @@
       projectId: '',
       zone: 'asia-northeast1-c',
       instanceName: '',
+      machineType: 'g2-standard-4',
       sshUser: '',
       sshKeyPath: '',
       knownHostsPath: '',
@@ -910,6 +933,11 @@
       configPath: 'config.json'
     }
   };
+
+  function specSummary() {
+    const m = state.config.provisioningModel === 'STANDARD' ? '按需' : 'SPOT';
+    return (state.config.zone || 'asia-northeast1-c') + ' · ' + m;
+  }
 
   const $ = (id) => document.getElementById(id);
   const el = {
@@ -967,6 +995,7 @@
     modalExtra: $('modalExtra'),
     modalActions: $('modalActions'),
     settingsLimitText: $('settingsLimitText'),
+    settingsSpecText: $('settingsSpecText'),
     toast: $('toast')
   };
 
@@ -1004,7 +1033,10 @@
     el.tunnelAddr.textContent = '127.0.0.1:' + (c.localPort || 18188);
     if (!state.tunnelConnected) {
       el.vramVal.textContent = c.gpuLabel || 'Cloud GPU';
-      el.vramSub.textContent = c.provisioningModel === 'SPOT' ? 'GCP Spot · 抢占式 GPU' : 'GCP 按需 GPU 实例';
+      el.vramSub.textContent = specSummary();
+    }
+    if (el.settingsSpecText) {
+      el.settingsSpecText.textContent = (c.machineType || 'g2-standard-4') + ' · ' + (c.provisioningModel === 'STANDARD' ? '按需' : 'SPOT') + ' · ' + (c.zone || '');
     }
 
     $('cfgProjectId').value = c.projectId || '';
@@ -1119,6 +1151,16 @@
     if (typeof data.runningSinceMs === 'number' && data.runningSinceMs > 0) state.runningSinceMs = data.runningSinceMs;
     else if (data.runningSinceMs === null) state.runningSinceMs = null;
     if (typeof data.maxRunSeconds === 'number' && data.maxRunSeconds >= 0) state.maxRunSeconds = data.maxRunSeconds;
+    if (data.zone) state.config.zone = data.zone;
+    if (data.machineType) state.config.machineType = data.machineType;
+    if (data.provisioningModel) state.config.provisioningModel = data.provisioningModel;
+    if (typeof data.hourlyCostUsd === 'number' && data.hourlyCostUsd > 0) state.config.hourlyCostUsd = data.hourlyCostUsd;
+    if (el.settingsSpecText) {
+      el.settingsSpecText.textContent = (state.config.machineType || 'g2-standard-4') + ' · ' + (state.config.provisioningModel === 'STANDARD' ? '按需' : 'SPOT') + ' · ' + (state.config.zone || '');
+    }
+    if (!state.tunnelConnected && el.vramSub) {
+      el.vramSub.textContent = specSummary();
+    }
     if (typeof data.tunnelConnected === 'boolean') state.tunnelConnected = data.tunnelConnected;
 
     el.heroTitle.textContent = data.title || '';
@@ -1228,7 +1270,7 @@
     el.vramVal.textContent = state.config.gpuLabel || 'Cloud GPU';
     el.vramBar.style.width = '0%';
     el.vramBar.classList.remove('high');
-    el.vramSub.textContent = state.config.provisioningModel === 'SPOT' ? 'GCP Spot · 抢占式 GPU' : 'GCP 按需 GPU 实例';
+    el.vramSub.textContent = specSummary();
     state.tunnelConnected = false;
     updateTunnelUi();
   }
@@ -1533,6 +1575,156 @@
     });
   }
 
+  function openSpecModal() {
+    if (state.busy) { showToast('操作进行中，请稍候'); return; }
+    const isStopped = state.uiState === 'stopped';
+    const isRunning = state.uiState === 'connected' || state.uiState === 'running';
+    let selModel = state.config.provisioningModel === 'STANDARD' ? 'STANDARD' : 'SPOT';
+    let selMt = MachinePrices[state.config.machineType] ? state.config.machineType : 'g2-standard-4';
+
+    const box = document.createElement('div');
+    box.className = 'dur-picker';
+
+    const sec1Head = document.createElement('div');
+    sec1Head.className = 'dur-picker-head';
+    sec1Head.innerHTML = '<span>计费模式（原地秒切）</span><span id="specPriceHint"></span>';
+    box.appendChild(sec1Head);
+
+    const modelRow = document.createElement('div');
+    modelRow.className = 'spec-grid-2';
+    const btnSpot = document.createElement('button');
+    btnSpot.type = 'button'; btnSpot.className = 'dur-chip'; btnSpot.textContent = 'SPOT 抢占式（省钱）'; btnSpot.disabled = !isStopped;
+    const btnStd = document.createElement('button');
+    btnStd.type = 'button'; btnStd.className = 'dur-chip'; btnStd.textContent = 'STANDARD 按需（稳库存）'; btnStd.disabled = !isStopped;
+    modelRow.appendChild(btnSpot); modelRow.appendChild(btnStd);
+    box.appendChild(modelRow);
+
+    const secMtHead = document.createElement('div');
+    secMtHead.className = 'dur-picker-head';
+    secMtHead.style.marginTop = '9px';
+    secMtHead.innerHTML = '<span>机型规格（单卡 L4 24GB）</span><span>保留全部盘</span>';
+    box.appendChild(secMtHead);
+
+    const mtGrid = document.createElement('div');
+    mtGrid.className = 'spec-grid-2';
+    const mtBtns = [];
+    Object.keys(MachinePrices).forEach((mt) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'dur-chip'; b.disabled = !isStopped;
+      b.textContent = mt.replace('g2-standard-', 'g2-') + ' · ' + MachinePrices[mt].ram + ' RAM';
+      b.addEventListener('click', () => { selMt = mt; renderSpec(); });
+      mtGrid.appendChild(b);
+      mtBtns.push({ mt: mt, btn: b });
+    });
+    box.appendChild(mtGrid);
+
+    const applyRow = document.createElement('div');
+    applyRow.className = 'spec-btn-row';
+    const btnApplySpec = document.createElement('button');
+    btnApplySpec.type = 'button'; btnApplySpec.className = 'btn-sm solid'; btnApplySpec.textContent = '应用规格与模式'; btnApplySpec.disabled = !isStopped;
+    btnApplySpec.addEventListener('click', () => {
+      closeModal();
+      post('updateInstanceConfig', { machineType: selMt, provisioningModel: selModel, startAfter: false });
+    });
+    applyRow.appendChild(btnApplySpec);
+    box.appendChild(applyRow);
+
+    const div = document.createElement('div');
+    div.className = 'spec-divider';
+    box.appendChild(div);
+
+    const secZoneHead = document.createElement('div');
+    secZoneHead.className = 'dur-picker-head';
+    secZoneHead.innerHTML = '<span>无损换区（机器镜像迁移）</span><span>当前：' + (state.config.zone || '') + '</span>';
+    box.appendChild(secZoneHead);
+
+    const zoneSel = document.createElement('select');
+    zoneSel.className = 'spec-sel';
+    zoneSel.id = 'specZoneSelect';
+    zoneSel.disabled = !isStopped;
+    const autoOpt = document.createElement('option');
+    autoOpt.value = '__AUTO__';
+    autoOpt.textContent = '自动寻找同区域有货可用区（推荐）';
+    zoneSel.appendChild(autoOpt);
+    (state.availableZones || []).forEach((z) => {
+      if (z === state.config.zone) return;
+      const o = document.createElement('option');
+      o.value = z; o.textContent = z;
+      zoneSel.appendChild(o);
+    });
+    box.appendChild(zoneSel);
+
+    const note = document.createElement('div');
+    note.className = 'dur-cost-note';
+    note.textContent = '通过临时机器镜像无损迁移磁盘与 SSH 配置（约 3–5 分钟），新实例 RUNNING 后自动清理旧盘与临时镜像。';
+    box.appendChild(note);
+
+    const migRow = document.createElement('div');
+    migRow.className = 'spec-btn-row';
+    const btnMig = document.createElement('button');
+    btnMig.type = 'button'; btnMig.className = 'btn-sm solid'; btnMig.textContent = '开始无损换区并开机'; btnMig.disabled = !isStopped;
+    btnMig.addEventListener('click', () => {
+      const val = zoneSel.value;
+      closeModal();
+      if (val === '__AUTO__') post('migrateZone', { autoPick: true });
+      else post('migrateZone', { targetZone: val, autoPick: false });
+    });
+    migRow.appendChild(btnMig);
+    box.appendChild(migRow);
+
+    function renderSpec() {
+      btnSpot.classList.toggle('active', selModel === 'SPOT');
+      btnStd.classList.toggle('active', selModel === 'STANDARD');
+      mtBtns.forEach((it) => it.btn.classList.toggle('active', it.mt === selMt));
+      const p = MachinePrices[selMt][selModel];
+      const hint = box.querySelector('#specPriceHint');
+      if (hint) hint.textContent = '预计 $' + p.toFixed(2) + '/h';
+    }
+    btnSpot.addEventListener('click', () => { selModel = 'SPOT'; renderSpec(); });
+    btnStd.addEventListener('click', () => { selModel = 'STANDARD'; renderSpec(); });
+    renderSpec();
+
+    showModal({
+      tone: isRunning ? 'amber' : '',
+      icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>',
+      title: '实例规格与可用区',
+      desc: isStopped
+        ? '可按需求切换 L4 机型/计费模式，或无损迁移到同区域其它有货可用区。'
+        : (isRunning ? 'Google Cloud 要求先停止虚拟机，才能修改规格、计费模式或换区。' : '请先点击「刷新」确认实例处于已关机状态。'),
+      extraNode: box,
+      horizontal: true,
+      buttons: [{ text: '关闭' }]
+    });
+
+    post('listZones');
+  }
+
+  function showStockoutModal(data) {
+    const btns = [
+      {
+        text: '自动换到同区有货可用区并开机（保持 ' + (data.provisioningModel || 'SPOT') + '）',
+        kind: 'primary',
+        onClick: () => post('migrateZone', { autoPick: true })
+      }
+    ];
+    if ((data.provisioningModel || 'SPOT') === 'SPOT') {
+      const sp = typeof data.standardPrice === 'number' ? data.standardPrice.toFixed(2) : '0.85';
+      btns.push({
+        text: '原地切换标准按需版立即开机（约 $' + sp + '/h）',
+        onClick: () => post('updateInstanceConfig', { machineType: data.machineType || state.config.machineType, provisioningModel: 'STANDARD', startAfter: true })
+      });
+    }
+    btns.push({ text: '稍后自己重试' });
+
+    showModal({
+      tone: 'amber',
+      icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><path d="M12 9v4M12 17h.01"/></svg>',
+      title: '当前可用区暂时缺货',
+      desc: (data.zone || state.config.zone) + ' 机房暂无 ' + (data.machineType || state.config.machineType) + ' (' + (data.provisioningModel || state.config.provisioningModel) + ') 库存。\n你的磁盘数据完好无损，未产生计算费。请选择处理方式：',
+      buttons: btns
+    });
+  }
+
   function showStartConfirm() {
     const picker = buildDurationPicker(currentHoursRounded(), false);
     const rate = hourlyRate();
@@ -1592,6 +1784,8 @@
   });
   $('btnEditDuration').addEventListener('click', openDurationModal);
   $('btnSettingsDuration').addEventListener('click', openDurationModal);
+  $('btnEditSpec').addEventListener('click', openSpecModal);
+  $('btnSettingsSpec').addEventListener('click', openSpecModal);
   $('btnCredits').addEventListener('click', () => post('openCredits'));
   $('linkCreditsTop').addEventListener('click', () => post('openCredits'));
   $('btnConsole').addEventListener('click', () => post('openConsole'));
@@ -1625,6 +1819,7 @@
       remotePort: parseInt($('cfgRemotePort').value, 10) || 8188,
       gpuLabel: $('cfgGpuLabel').value,
       regionLabel: $('cfgRegionLabel').value,
+      machineType: state.config.machineType || 'g2-standard-4',
       hourlyCostUsd: parseFloat($('cfgCost').value) || 0,
       provisioningModel: $('cfgModel').value,
       billingAccountId: $('cfgBilling').value
@@ -1685,6 +1880,28 @@
         break;
       case 'diag':
         applyDiag(msg);
+        break;
+      case 'zones':
+        state.availableZones = msg.zones || [];
+        const sel = document.getElementById('specZoneSelect');
+        if (sel) {
+          const prev = sel.value;
+          sel.innerHTML = '';
+          const ao = document.createElement('option');
+          ao.value = '__AUTO__';
+          ao.textContent = '自动寻找同区域有货可用区（推荐）';
+          sel.appendChild(ao);
+          state.availableZones.forEach((z) => {
+            if (z === state.config.zone) return;
+            const o = document.createElement('option');
+            o.value = z; o.textContent = z;
+            sel.appendChild(o);
+          });
+          if (prev) sel.value = prev;
+        }
+        break;
+      case 'showStockoutModal':
+        showStockoutModal(msg);
         break;
       case 'toast':
         showToast(msg.message || '');

@@ -2,6 +2,7 @@
   "projectId": "your-gcp-project-id",
   "zone": "asia-northeast1-c",
   "instanceName": "comfyui-spot",
+  "machineType": "g2-standard-4",
   "sshUser": "your-ssh-user",
   "sshKeyPath": "C:\\Users\\you\\.ssh\\comfyui_tunnel_key",
   "knownHostsPath": "C:\\Users\\you\\.ssh\\comfyui_known_hosts",

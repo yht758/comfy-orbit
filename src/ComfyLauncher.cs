@@ -97,6 +97,7 @@ internal sealed class LauncherConfig
     public string projectId = "";
     public string zone = "asia-northeast1-c";
     public string instanceName = "";
+    public string machineType = "g2-standard-4";
     public string sshUser = "";
     public string sshKeyPath = "";
     public string knownHostsPath = "";
@@ -147,6 +148,7 @@ internal sealed class LauncherConfig
         projectId = (projectId ?? "").Trim();
         zone = String.IsNullOrWhiteSpace(zone) ? "asia-northeast1-c" : zone.Trim();
         instanceName = (instanceName ?? "").Trim();
+        machineType = String.IsNullOrWhiteSpace(machineType) ? "g2-standard-4" : machineType.Trim();
         sshUser = (sshUser ?? "").Trim();
         sshKeyPath = (sshKeyPath ?? "").Trim();
         knownHostsPath = (knownHostsPath ?? "").Trim();
@@ -156,8 +158,7 @@ internal sealed class LauncherConfig
         regionLabel = String.IsNullOrWhiteSpace(regionLabel) ? "GPU" : regionLabel.Trim();
         if (hourlyCostUsd < 0 || double.IsNaN(hourlyCostUsd) || double.IsInfinity(hourlyCostUsd)) hourlyCostUsd = 0.52;
         billingAccountId = (billingAccountId ?? "").Trim();
-        var pm = (provisioningModel ?? "SPOT").Trim().ToUpperInvariant();
-        provisioningModel = pm == "STANDARD" ? "STANDARD" : "SPOT";
+        provisioningModel = LauncherLogic.NormalizeModel(provisioningModel);
     }
 }
 
@@ -167,6 +168,8 @@ internal sealed class VmInfo
     public string IP;
     public DateTime? LastStartUtc;
     public int MaxRunSeconds;
+    public string MachineType = "g2-standard-4";
+    public string ProvisioningModel = "SPOT";
 }
 
 internal sealed class SystemStatsInfo
@@ -186,9 +189,15 @@ internal sealed class UserPrefs
     public string closeBehavior = "ask";
 }
 
+internal sealed class StockoutException : Exception
+{
+    public StockoutException(string message) : base(message) { }
+}
+
 internal static class LauncherLogic
 {
     internal const string InstallerUrl = "https://dl.google.com/dl/cloudsdk/channels/rapid/GoogleCloudSDKInstaller.exe";
+    internal static readonly string[] AllowedG2Types = { "g2-standard-4", "g2-standard-8", "g2-standard-12", "g2-standard-16" };
     internal static readonly string AppDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ComfyOrbit");
     internal static readonly string PortableConfigPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json");
     internal static readonly string UserConfigPath = Path.Combine(AppDataDir, "config.json");
@@ -319,19 +328,110 @@ internal static class LauncherLogic
 
     internal static string VisibleCommand(string path, string args) { return "/d /s /k \"\"" + path + "\" " + args + "\""; }
     internal static string HiddenCommand(string path, string args) { return "/d /s /c \"\"" + path + "\" " + args + "\""; }
-    internal static string CommonArgs(LauncherConfig cfg) { return " --project=" + cfg.projectId + " --zone=" + cfg.zone + " --quiet"; }
+    internal static string CommonArgs(LauncherConfig cfg, string zoneOverride = null)
+    {
+        string z = String.IsNullOrWhiteSpace(zoneOverride) ? cfg.zone : zoneOverride.Trim();
+        return " --project=" + cfg.projectId + " --zone=" + z + " --quiet";
+    }
     internal static string Quote(string s) { return "\"" + s + "\""; }
 
-    internal static string BuildSetSchedulingArgs(LauncherConfig cfg, int hours)
+    internal static string ExtractRegion(string zone)
     {
-        if (hours < 0 || hours > 24)
-            throw new ArgumentOutOfRangeException("hours", "自动关机时长须为 0（不限时）或 1–24 小时。");
-        string tail = hours == 0 ? "--clear-max-run-duration" : "--max-run-duration=" + hours + "h";
-        string modelFlags = String.Equals(cfg.provisioningModel, "SPOT", StringComparison.OrdinalIgnoreCase)
-            ? "--provisioning-model=SPOT --maintenance-policy=TERMINATE --no-restart-on-failure "
-            : "";
-        return "compute instances set-scheduling " + cfg.instanceName + CommonArgs(cfg)
-            + " " + modelFlags + "--instance-termination-action=STOP " + tail;
+        var z = (zone ?? "").Trim();
+        int idx = z.LastIndexOf('-');
+        return idx > 0 ? z.Substring(0, idx) : z;
+    }
+
+    internal static string ExtractShortName(string resourceUrl)
+    {
+        var s = (resourceUrl ?? "").Trim();
+        if (s.Length == 0) return "";
+        int idx = s.LastIndexOf('/');
+        return idx >= 0 && idx + 1 < s.Length ? s.Substring(idx + 1) : s;
+    }
+
+    internal static string NormalizeModel(string model)
+    {
+        var m = (model ?? "SPOT").Trim().ToUpperInvariant();
+        return m == "STANDARD" ? "STANDARD" : "SPOT";
+    }
+
+    internal static double EstimateHourlyUsd(string machineType, string model, double fallback)
+    {
+        bool isSpot = NormalizeModel(model) == "SPOT";
+        switch ((machineType ?? "").Trim())
+        {
+            case "g2-standard-4": return isSpot ? 0.52 : 0.85;
+            case "g2-standard-8": return isSpot ? 0.64 : 1.08;
+            case "g2-standard-12": return isSpot ? 0.77 : 1.30;
+            case "g2-standard-16": return isSpot ? 0.89 : 1.53;
+            default: return fallback > 0 ? fallback : (isSpot ? 0.52 : 0.85);
+        }
+    }
+
+    internal static bool IsStockoutError(string message)
+    {
+        var s = message ?? "";
+        return s.IndexOf("stockout", StringComparison.OrdinalIgnoreCase) >= 0
+            || s.IndexOf("ZONE_RESOURCE_POOL_EXHAUSTED", StringComparison.OrdinalIgnoreCase) >= 0
+            || s.IndexOf("does not have enough resources", StringComparison.OrdinalIgnoreCase) >= 0
+            || s.IndexOf("currently unavailable in the", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    internal static string BuildSetMachineTypeArgs(LauncherConfig cfg, string machineType)
+    {
+        var mt = (machineType ?? "").Trim();
+        if (!AllowedG2Types.Contains(mt))
+            throw new ArgumentException("为防误选昂贵多卡机型，原地切换仅允许单卡 L4 规格：g2-standard-4 / 8 / 12 / 16");
+        return "compute instances set-machine-type " + cfg.instanceName + CommonArgs(cfg) + " --machine-type=" + mt;
+    }
+
+    internal static string BuildSetSchedulingArgs(LauncherConfig cfg, string model, int maxRunSeconds)
+    {
+        if (maxRunSeconds < 0 || maxRunSeconds > 86400)
+            throw new ArgumentOutOfRangeException("maxRunSeconds", "自动关机时长须为 0（不限时）或 1–24 小时。");
+        string pm = NormalizeModel(model);
+        var sb = new StringBuilder();
+        sb.Append("compute instances set-scheduling ").Append(cfg.instanceName).Append(CommonArgs(cfg));
+        sb.Append(" --provisioning-model=").Append(pm);
+        sb.Append(" --maintenance-policy=TERMINATE --no-restart-on-failure");
+        if (pm == "SPOT")
+        {
+            sb.Append(" --instance-termination-action=STOP");
+            if (maxRunSeconds > 0) sb.Append(" --max-run-duration=").Append(maxRunSeconds).Append('s');
+            else sb.Append(" --clear-max-run-duration");
+        }
+        else
+        {
+            if (maxRunSeconds > 0) sb.Append(" --instance-termination-action=STOP --max-run-duration=").Append(maxRunSeconds).Append('s');
+            else sb.Append(" --clear-instance-termination-action --clear-max-run-duration");
+        }
+        return sb.ToString();
+    }
+
+    internal static string BuildCreateFromMachineImageArgs(LauncherConfig cfg, string targetZone, string imgName, string machineType, string model, int maxRunSeconds)
+    {
+        var mt = (machineType ?? cfg.machineType).Trim();
+        string pm = NormalizeModel(model);
+        var sb = new StringBuilder();
+        sb.Append("compute instances create ").Append(cfg.instanceName);
+        sb.Append(" --project=").Append(cfg.projectId);
+        sb.Append(" --zone=").Append(targetZone);
+        sb.Append(" --source-machine-image=").Append(imgName);
+        if (mt.Length > 0) sb.Append(" --machine-type=").Append(mt);
+        sb.Append(" --maintenance-policy=TERMINATE --no-restart-on-failure");
+        sb.Append(" --provisioning-model=").Append(pm);
+        if (pm == "SPOT")
+        {
+            sb.Append(" --instance-termination-action=STOP");
+            if (maxRunSeconds > 0) sb.Append(" --max-run-duration=").Append(maxRunSeconds).Append('s');
+        }
+        else if (maxRunSeconds > 0)
+        {
+            sb.Append(" --instance-termination-action=STOP --max-run-duration=").Append(maxRunSeconds).Append('s');
+        }
+        sb.Append(" --quiet");
+        return sb.ToString();
     }
 
     internal static string SshArgs(LauncherConfig cfg, string ip)
@@ -386,6 +486,16 @@ internal static class LauncherLogic
             int sec;
             if (durRaw.Length > 0 && int.TryParse(durRaw, out sec) && sec > 0)
                 info.MaxRunSeconds = sec;
+        }
+        if (parts.Length > 4)
+        {
+            var mt = ExtractShortName(parts[4]);
+            if (mt.Length > 0) info.MachineType = mt;
+        }
+        if (parts.Length > 5)
+        {
+            var pm = parts[5].Trim();
+            if (pm.Length > 0) info.ProvisioningModel = NormalizeModel(pm);
         }
         return info;
     }
@@ -516,8 +626,8 @@ internal static class LauncherLogic
 
     internal static void CheckSelf()
     {
-        var v1 = ParseVm("RUNNING|198.51.100.10|2026-12-25T10:00:00.000-08:00|3600");
-        if (v1.State != "RUNNING" || v1.IP != "198.51.100.10" || !v1.LastStartUtc.HasValue || v1.MaxRunSeconds != 3600)
+        var v1 = ParseVm("RUNNING|198.51.100.10|2026-12-25T10:00:00.000-08:00|3600|https://www.googleapis.com/compute/v1/projects/p/zones/asia-northeast1-c/machineTypes/g2-standard-8|STANDARD");
+        if (v1.State != "RUNNING" || v1.IP != "198.51.100.10" || !v1.LastStartUtc.HasValue || v1.MaxRunSeconds != 3600 || v1.MachineType != "g2-standard-8" || v1.ProvisioningModel != "STANDARD")
             throw new Exception("ParseVm pipe format failed");
 
         var v2 = ParseVm("RUNNING\t198.51.100.10");
@@ -537,6 +647,7 @@ internal static class LauncherLogic
             projectId = "demo-gcp-project",
             zone = "asia-northeast1-c",
             instanceName = "comfyui-demo",
+            machineType = "g2-standard-4",
             sshUser = "demo-user",
             sshKeyPath = @"C:\keys\demo_key",
             knownHostsPath = @"C:\keys\demo_known_hosts",
@@ -545,17 +656,32 @@ internal static class LauncherLogic
             provisioningModel = "SPOT"
         };
 
+        if (ExtractRegion("asia-northeast1-c") != "asia-northeast1")
+            throw new Exception("ExtractRegion failed");
+        if (!IsStockoutError("reason: stockout message: does not have enough resources"))
+            throw new Exception("IsStockoutError positive failed");
+        if (IsStockoutError("Permission denied (publickey)"))
+            throw new Exception("IsStockoutError negative failed");
+
         var ssh = SshArgs(cfg, "198.51.100.10");
         if (!ssh.Contains("StrictHostKeyChecking=yes") || !ssh.Contains("127.0.0.1:18188:127.0.0.1:8188") || !ssh.Contains("HostKeyAlias=comfyui-demo"))
             throw new Exception("SshArgs security check failed");
 
-        var sched4 = BuildSetSchedulingArgs(cfg, 4);
-        if (!sched4.Contains("--provisioning-model=SPOT") || !sched4.Contains("--instance-termination-action=STOP") || !sched4.Contains("--max-run-duration=4h") || sched4.Contains("DELETE"))
-            throw new Exception("BuildSetSchedulingArgs(4) failed");
+        var mtArgs = BuildSetMachineTypeArgs(cfg, "g2-standard-8");
+        if (!mtArgs.Contains("--machine-type=g2-standard-8"))
+            throw new Exception("BuildSetMachineTypeArgs failed");
 
-        var sched0 = BuildSetSchedulingArgs(cfg, 0);
-        if (!sched0.Contains("--clear-max-run-duration") || !sched0.Contains("--provisioning-model=SPOT"))
-            throw new Exception("BuildSetSchedulingArgs(0) failed");
+        var sSpot4 = BuildSetSchedulingArgs(cfg, "SPOT", 14400);
+        if (!sSpot4.Contains("--provisioning-model=SPOT") || !sSpot4.Contains("--instance-termination-action=STOP") || !sSpot4.Contains("--max-run-duration=14400s") || sSpot4.Contains("DELETE"))
+            throw new Exception("BuildSetSchedulingArgs SPOT 4h failed");
+
+        var sStd0 = BuildSetSchedulingArgs(cfg, "STANDARD", 0);
+        if (!sStd0.Contains("--clear-instance-termination-action --clear-max-run-duration") || !sStd0.Contains("--provisioning-model=STANDARD"))
+            throw new Exception("BuildSetSchedulingArgs STANDARD unlimited failed");
+
+        var cr = BuildCreateFromMachineImageArgs(cfg, "asia-northeast1-a", "tmp-img-1", "g2-standard-4", "SPOT", 3600);
+        if (!cr.Contains("--source-machine-image=tmp-img-1") || !cr.Contains("--zone=asia-northeast1-a") || !cr.Contains("--instance-termination-action=STOP") || cr.Contains("DELETE"))
+            throw new Exception("BuildCreateFromMachineImageArgs failed");
 
         var stL4 = ParseSystemStats("{\"system\":{\"ram_total\":17179869184,\"ram_free\":10737418240},\"devices\":[{\"name\":\"cuda:0 NVIDIA L4 : cudaMallocAsync\",\"vram_total\":24152899584,\"vram_free\":12076449792}]}");
         if (!stL4.Connected || stL4.GpuName != "NVIDIA L4" || Math.Abs(stL4.VramUsedGb - 11.24) > 0.1 || Math.Abs(stL4.RamUsedGb - 6.0) > 0.1)
@@ -634,6 +760,7 @@ internal sealed class LauncherForm : Form
                 projectId = "demo-gcp-project",
                 zone = "asia-northeast1-c",
                 instanceName = "comfyui-spot-demo",
+                machineType = "g2-standard-4",
                 sshUser = "demo-user",
                 sshKeyPath = @"C:\Users\demo\.ssh\comfyui_tunnel_key",
                 knownHostsPath = @"C:\Users\demo\.ssh\comfyui_known_hosts",
@@ -805,6 +932,7 @@ internal sealed class LauncherForm : Form
             { "projectId", config.projectId },
             { "zone", config.zone },
             { "instanceName", config.instanceName },
+            { "machineType", config.machineType },
             { "sshUser", config.sshUser },
             { "sshKeyPath", config.sshKeyPath },
             { "knownHostsPath", config.knownHostsPath },
@@ -820,6 +948,27 @@ internal sealed class LauncherForm : Form
         };
     }
 
+    Dictionary<string, object> StateDto()
+    {
+        return new Dictionary<string, object>
+        {
+            { "type", "state" },
+            { "uiState", currentUiState },
+            { "title", currentTitle },
+            { "sub", currentSub },
+            { "busy", busy },
+            { "step", currentStep },
+            { "progress", currentProgress },
+            { "runningSinceMs", runningSinceMs },
+            { "maxRunSeconds", maxRunSeconds },
+            { "tunnelConnected", tunnelConnected },
+            { "zone", config.zone },
+            { "machineType", config.machineType },
+            { "provisioningModel", config.provisioningModel },
+            { "hourlyCostUsd", config.hourlyCostUsd }
+        };
+    }
+
     void PushState(string uiState, string title, string sub, bool isBusy, int step, int progress)
     {
         currentUiState = uiState;
@@ -828,20 +977,7 @@ internal sealed class LauncherForm : Form
         busy = isBusy;
         currentStep = step;
         currentProgress = progress;
-
-        SendToUi(new Dictionary<string, object>
-        {
-            { "type", "state" },
-            { "uiState", uiState },
-            { "title", title },
-            { "sub", sub },
-            { "busy", isBusy },
-            { "step", step },
-            { "progress", progress },
-            { "runningSinceMs", runningSinceMs },
-            { "maxRunSeconds", maxRunSeconds },
-            { "tunnelConnected", tunnelConnected }
-        });
+        SendToUi(StateDto());
     }
 
     void PushSdk()
@@ -854,6 +990,16 @@ internal sealed class LauncherForm : Form
         });
     }
 
+    void PersistConfigSilently()
+    {
+        try
+        {
+            LauncherLogic.SaveConfig(config);
+            SendToUi(new Dictionary<string, object> { { "type", "config" }, { "config", ConfigDto() } });
+        }
+        catch { }
+    }
+
     void OnWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
         Dictionary<string, object> msg;
@@ -864,29 +1010,13 @@ internal sealed class LauncherForm : Form
 
         switch (type)
         {
-            case "ready":
-                OnUiReady();
-                break;
-            case "drag":
-                ReleaseCapture();
-                SendMessage(Handle, 0xA1, 0x2, 0);
-                break;
-            case "minimize":
-                WindowState = FormWindowState.Minimized;
-                break;
-            case "requestClose":
-                RequestClose();
-                break;
-            case "forceClose":
-                StartSmoothExit();
-                break;
-            case "exitAnimationDone":
-                exitFallbackTimer.Stop();
-                FinishExitAsync();
-                break;
-            case "refresh":
-                BeginWork(RefreshState);
-                break;
+            case "ready": OnUiReady(); break;
+            case "drag": ReleaseCapture(); SendMessage(Handle, 0xA1, 0x2, 0); break;
+            case "minimize": WindowState = FormWindowState.Minimized; break;
+            case "requestClose": RequestClose(); break;
+            case "forceClose": StartSmoothExit(); break;
+            case "exitAnimationDone": exitFallbackTimer.Stop(); FinishExitAsync(); break;
+            case "refresh": BeginWork(RefreshState); break;
             case "startConfirmed":
                 int? desiredHours = null;
                 if (msg.ContainsKey("desiredHours") && msg["desiredHours"] != null)
@@ -908,38 +1038,31 @@ internal sealed class LauncherForm : Form
                 }
                 BeginWork(delegate { UpdateMaxRunDuration(targetHours); });
                 break;
+            case "listZones": ListCandidateZonesAsync(); break;
+            case "updateInstanceConfig":
+                string nextMt = msg.ContainsKey("machineType") ? Convert.ToString(msg["machineType"]) : config.machineType;
+                string nextModel = msg.ContainsKey("provisioningModel") ? Convert.ToString(msg["provisioningModel"]) : config.provisioningModel;
+                bool startAfter = msg.ContainsKey("startAfter") && Convert.ToBoolean(msg["startAfter"]);
+                BeginWork(delegate { UpdateInstanceConfig(nextMt, nextModel, startAfter); });
+                break;
+            case "migrateZone":
+                string targetZone = msg.ContainsKey("targetZone") ? Convert.ToString(msg["targetZone"]) : "";
+                bool autoPick = msg.ContainsKey("autoPick") && Convert.ToBoolean(msg["autoPick"]);
+                BeginWork(delegate { MigrateZone(targetZone, autoPick); });
+                break;
             case "stopConfirmed":
                 bool exitAfter = msg.ContainsKey("exitAfter") && Convert.ToBoolean(msg["exitAfter"]);
                 BeginWork(delegate { StopVm(exitAfter); });
                 break;
-            case "openUi":
-                LaunchUrl(config.UiUrl);
-                AddLog("info", "已打开 ComfyUI 网页。");
-                break;
-            case "openCredits":
-                LaunchUrl(config.BillingCreditsUrl);
-                break;
-            case "openConsole":
-                LaunchUrl(config.ConsoleUrl);
-                break;
-            case "login":
-                Login();
-                break;
-            case "chooseCloud":
-                ChooseCloud();
-                break;
-            case "installCloud":
-                LaunchUrl(LauncherLogic.InstallerUrl);
-                break;
-            case "browseFile":
-                BrowseConfigFile(msg.ContainsKey("field") ? Convert.ToString(msg["field"]) : "");
-                break;
-            case "saveConfig":
-                SaveConfigFromUi(msg);
-                break;
-            case "runDiag":
-                RunDiagAsync();
-                break;
+            case "openUi": LaunchUrl(config.UiUrl); AddLog("info", "已打开 ComfyUI 网页。"); break;
+            case "openCredits": LaunchUrl(config.BillingCreditsUrl); break;
+            case "openConsole": LaunchUrl(config.ConsoleUrl); break;
+            case "login": Login(); break;
+            case "chooseCloud": ChooseCloud(); break;
+            case "installCloud": LaunchUrl(LauncherLogic.InstallerUrl); break;
+            case "browseFile": BrowseConfigFile(msg.ContainsKey("field") ? Convert.ToString(msg["field"]) : ""); break;
+            case "saveConfig": SaveConfigFromUi(msg); break;
+            case "runDiag": RunDiagAsync(); break;
             case "killTunnel":
                 Task.Run(delegate
                 {
@@ -973,12 +1096,7 @@ internal sealed class LauncherForm : Form
                         var bg = t == "light" ? Color.FromArgb(244, 244, 246) : Color.FromArgb(9, 9, 11);
                         BackColor = bg;
                         webView.DefaultBackgroundColor = bg;
-                        try
-                        {
-                            int dark = t == "dark" ? 1 : 0;
-                            DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
-                        }
-                        catch { }
+                        try { int dark = t == "dark" ? 1 : 0; DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int)); } catch { }
                     }
                 }
                 if (msg.ContainsKey("splashEnabled"))
@@ -997,14 +1115,7 @@ internal sealed class LauncherForm : Form
         using (var d = new OpenFileDialog { Title = title, Filter = "所有文件|*.*", CheckFileExists = true })
         {
             if (d.ShowDialog(this) == DialogResult.OK)
-            {
-                SendToUi(new Dictionary<string, object>
-                {
-                    { "type", "filePicked" },
-                    { "field", field },
-                    { "path", d.FileName }
-                });
-            }
+                SendToUi(new Dictionary<string, object> { { "type", "filePicked" }, { "field", field }, { "path", d.FileName } });
         }
     }
 
@@ -1017,6 +1128,7 @@ internal sealed class LauncherForm : Form
                 projectId = GetStr(msg, "projectId"),
                 zone = GetStr(msg, "zone"),
                 instanceName = GetStr(msg, "instanceName"),
+                machineType = GetStr(msg, "machineType"),
                 sshUser = GetStr(msg, "sshUser"),
                 sshKeyPath = GetStr(msg, "sshKeyPath"),
                 knownHostsPath = GetStr(msg, "knownHostsPath"),
@@ -1050,22 +1162,9 @@ internal sealed class LauncherForm : Form
         }
     }
 
-    static string GetStr(Dictionary<string, object> d, string k)
-    {
-        return (d.ContainsKey(k) && d[k] != null) ? Convert.ToString(d[k]) : "";
-    }
-
-    static int GetInt(Dictionary<string, object> d, string k, int fallback)
-    {
-        int v;
-        return (d.ContainsKey(k) && d[k] != null && int.TryParse(Convert.ToString(d[k]), out v)) ? v : fallback;
-    }
-
-    static double GetDouble(Dictionary<string, object> d, string k, double fallback)
-    {
-        double v;
-        return (d.ContainsKey(k) && d[k] != null && double.TryParse(Convert.ToString(d[k]), out v)) ? v : fallback;
-    }
+    static string GetStr(Dictionary<string, object> d, string k) { return (d.ContainsKey(k) && d[k] != null) ? Convert.ToString(d[k]) : ""; }
+    static int GetInt(Dictionary<string, object> d, string k, int fallback) { int v; return (d.ContainsKey(k) && d[k] != null && int.TryParse(Convert.ToString(d[k]), out v)) ? v : fallback; }
+    static double GetDouble(Dictionary<string, object> d, string k, double fallback) { double v; return (d.ContainsKey(k) && d[k] != null && double.TryParse(Convert.ToString(d[k]), out v)) ? v : fallback; }
 
     void OnUiReady()
     {
@@ -1112,23 +1211,11 @@ internal sealed class LauncherForm : Form
                     { "path", gcloud ?? "" }
                 }
             },
-            { "vm", new Dictionary<string, object>
-                {
-                    { "uiState", currentUiState },
-                    { "title", currentTitle },
-                    { "sub", currentSub },
-                    { "busy", busy },
-                    { "step", currentStep },
-                    { "progress", currentProgress },
-                    { "runningSinceMs", runningSinceMs },
-                    { "maxRunSeconds", maxRunSeconds },
-                    { "tunnelConnected", tunnelConnected }
-                }
-            },
+            { "vm", StateDto() },
             { "logs", logsCopy }
         });
 
-        AddLog("info", "ComfyOrbit 已就绪。尚未执行开机或创建云端资源。");
+        AddLog("info", "ComfyOrbit v1.1.0 已就绪。尚未执行开机或创建云端资源。");
 
         if (isPreview)
         {
@@ -1162,25 +1249,14 @@ internal sealed class LauncherForm : Form
             using (var fs = File.Create(previewOutPath))
                 await webView.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, fs);
         }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine(ex.ToString());
-        }
-        finally
-        {
-            allowClose = true;
-            Close();
-        }
+        catch (Exception ex) { Console.Error.WriteLine(ex.ToString()); }
+        finally { allowClose = true; Close(); }
     }
 
     void RequestClose()
     {
         if (exiting) return;
-        if (busy)
-        {
-            SendToUi(new Dictionary<string, object> { { "type", "showBusyNotice" } });
-            return;
-        }
+        if (busy) { SendToUi(new Dictionary<string, object> { { "type", "showBusyNotice" } }); return; }
         if ((mayBeRunning || IsTunnelAlive()) && prefs.closeBehavior != "closeOnly")
         {
             SendToUi(new Dictionary<string, object> { { "type", "showExitConfirm" } });
@@ -1199,10 +1275,7 @@ internal sealed class LauncherForm : Form
             SendToUi(new Dictionary<string, object> { { "type", "playExit" } });
             exitFallbackTimer.Start();
         }
-        else
-        {
-            FinishExitAsync();
-        }
+        else FinishExitAsync();
     }
 
     void FinishExitAsync()
@@ -1212,19 +1285,10 @@ internal sealed class LauncherForm : Form
         pollTimer.Stop();
         exitFallbackTimer.Stop();
         try { Hide(); } catch { }
-
         Task.Run(delegate
         {
             StopTunnelSafe();
-            try
-            {
-                BeginInvoke(new Action(delegate
-                {
-                    allowClose = true;
-                    Application.Exit();
-                }));
-            }
-            catch { }
+            try { BeginInvoke(new Action(delegate { allowClose = true; Application.Exit(); })); } catch { }
         });
     }
 
@@ -1235,14 +1299,7 @@ internal sealed class LauncherForm : Form
         RequestClose();
     }
 
-    bool IsTunnelAlive()
-    {
-        lock (tunnelLock)
-        {
-            try { return tunnel != null && !tunnel.HasExited; }
-            catch { return false; }
-        }
-    }
+    bool IsTunnelAlive() { lock (tunnelLock) { try { return tunnel != null && !tunnel.HasExited; } catch { return false; } } }
 
     void StartTunnel(string ip)
     {
@@ -1258,8 +1315,7 @@ internal sealed class LauncherForm : Form
         };
         proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
         {
-            if (e.Data != null)
-                lock (sshError) { if (sshError.Length < 4000) sshError.AppendLine(e.Data); }
+            if (e.Data != null) lock (sshError) { if (sshError.Length < 4000) sshError.AppendLine(e.Data); }
         };
         proc.OutputDataReceived += delegate { };
         proc.Start();
@@ -1271,25 +1327,10 @@ internal sealed class LauncherForm : Form
     void StopTunnelSafe()
     {
         Process p;
-        lock (tunnelLock)
-        {
-            p = tunnel;
-            tunnel = null;
-        }
+        lock (tunnelLock) { p = tunnel; tunnel = null; }
         if (p == null) return;
-        try
-        {
-            if (!p.HasExited)
-            {
-                p.Kill();
-                p.WaitForExit(1500);
-            }
-        }
-        catch { }
-        finally
-        {
-            try { p.Dispose(); } catch { }
-        }
+        try { if (!p.HasExited) { p.Kill(); p.WaitForExit(1500); } } catch { }
+        finally { try { p.Dispose(); } catch { } }
     }
 
     void PollStatsAsync()
@@ -1328,93 +1369,65 @@ internal sealed class LauncherForm : Form
         Task.Run(delegate
         {
             var items = new List<Dictionary<string, object>>();
-
             bool hasCloud = LauncherLogic.ValidCloud(gcloud);
-            items.Add(new Dictionary<string, object>
-            {
-                { "name", "Google Cloud CLI" },
-                { "status", hasCloud ? "ok" : "err" },
-                { "detail", hasCloud ? "已找到 gcloud.cmd" : "未配置路径" }
-            });
-
+            items.Add(new Dictionary<string, object> { { "name", "Google Cloud CLI" }, { "status", hasCloud ? "ok" : "err" }, { "detail", hasCloud ? "已找到 gcloud.cmd" : "未配置路径" } });
             bool hasCfg = config.IsConfigured();
-            items.Add(new Dictionary<string, object>
-            {
-                { "name", "实例配置" },
-                { "status", hasCfg ? "ok" : "warn" },
-                { "detail", hasCfg ? config.instanceName + " (" + config.zone + ")" : "请在下方填写项目 ID 与实例名" }
-            });
-
-            bool hasKey = false;
-            try { hasKey = !String.IsNullOrWhiteSpace(config.sshKeyPath) && File.Exists(config.sshKeyPath); } catch { }
-            items.Add(new Dictionary<string, object>
-            {
-                { "name", "SSH 专用私钥" },
-                { "status", hasKey ? "ok" : "err" },
-                { "detail", hasKey ? "文件存在" : "未配置或文件不存在" }
-            });
-
-            bool hasHosts = false;
-            try { hasHosts = !String.IsNullOrWhiteSpace(config.knownHostsPath) && File.Exists(config.knownHostsPath); } catch { }
-            items.Add(new Dictionary<string, object>
-            {
-                { "name", "主机指纹校验" },
-                { "status", hasHosts ? "ok" : "err" },
-                { "detail", hasHosts ? "known_hosts 正常" : "未配置或文件缺失" }
-            });
-
+            items.Add(new Dictionary<string, object> { { "name", "实例配置" }, { "status", hasCfg ? "ok" : "warn" }, { "detail", hasCfg ? config.instanceName + " (" + config.zone + ")" : "请在下方填写项目 ID 与实例名" } });
+            bool hasKey = false; try { hasKey = !String.IsNullOrWhiteSpace(config.sshKeyPath) && File.Exists(config.sshKeyPath); } catch { }
+            items.Add(new Dictionary<string, object> { { "name", "SSH 专用私钥" }, { "status", hasKey ? "ok" : "err" }, { "detail", hasKey ? "文件存在" : "未配置或文件不存在" } });
+            bool hasHosts = false; try { hasHosts = !String.IsNullOrWhiteSpace(config.knownHostsPath) && File.Exists(config.knownHostsPath); } catch { }
+            items.Add(new Dictionary<string, object> { { "name", "主机指纹校验" }, { "status", hasHosts ? "ok" : "err" }, { "detail", hasHosts ? "known_hosts 正常" : "未配置或文件缺失" } });
             bool portBusy = LauncherLogic.PortInUse(config.localPort);
             bool ownTunnel = IsTunnelAlive();
-            items.Add(new Dictionary<string, object>
-            {
-                { "name", "本地端口 " + config.localPort },
-                { "status", portBusy ? (ownTunnel ? "ok" : "warn") : "ok" },
-                { "detail", portBusy ? (ownTunnel ? "本程序 SSH 隧道占用中" : "被外部程序或旧连接占用") : "空闲可用" }
-            });
-
-            SendToUi(new Dictionary<string, object>
-            {
-                { "type", "diag" },
-                { "items", items },
-                { "canKillTunnel", ownTunnel }
-            });
+            items.Add(new Dictionary<string, object> { { "name", "本地端口 " + config.localPort }, { "status", portBusy ? (ownTunnel ? "ok" : "warn") : "ok" }, { "detail", portBusy ? (ownTunnel ? "本程序 SSH 隧道占用中" : "被外部程序或旧连接占用") : "空闲可用" } });
+            SendToUi(new Dictionary<string, object> { { "type", "diag" }, { "items", items }, { "canKillTunnel", ownTunnel } });
         });
     }
 
-    static void LaunchUrl(string url)
+    void ListCandidateZonesAsync()
     {
-        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+        if (!LauncherLogic.ValidCloud(gcloud) || !config.IsConfigured()) return;
+        Task.Run(delegate
+        {
+            try
+            {
+                var zones = QueryCandidateZones(config.zone, config.machineType, true);
+                SendToUi(new Dictionary<string, object> { { "type", "zones" }, { "currentZone", config.zone }, { "zones", zones } });
+            }
+            catch (Exception ex) { AddLog("warn", "查询候选可用区失败：" + LauncherLogic.TrimLog(ex.Message)); }
+        });
     }
+
+    List<string> QueryCandidateZones(string baseZone, string machineType, bool includeCurrent)
+    {
+        string region = LauncherLogic.ExtractRegion(baseZone);
+        string raw = Gcloud("compute machine-types list --project=" + config.projectId + " --filter=\"name=" + machineType + " AND zone:" + region + "-*\" --format=\"value(zone)\" --quiet", 45000);
+        var list = raw.Split(new[] { '\r', '\n', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(z => LauncherLogic.ExtractShortName(z))
+            .Where(z => z.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(z => z)
+            .ToList();
+        if (!includeCurrent)
+            list = list.Where(z => !String.Equals(z, baseZone, StringComparison.OrdinalIgnoreCase)).ToList();
+        return list;
+    }
+
+    static void LaunchUrl(string url) { try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { } }
 
     bool EnsureReady()
     {
-        if (!LauncherLogic.ValidCloud(gcloud))
-        {
-            gcloud = LauncherLogic.FindCloud();
-            PushSdk();
-        }
+        if (!LauncherLogic.ValidCloud(gcloud)) { gcloud = LauncherLogic.FindCloud(); PushSdk(); }
         if (gcloud == null)
         {
             SendToUi(new Dictionary<string, object> { { "type", "openTab" }, { "tab", "settings" } });
-            SendToUi(new Dictionary<string, object>
-            {
-                { "type", "showInfoModal" },
-                { "tone", "amber" },
-                { "title", "尚未找到 Google Cloud CLI" },
-                { "desc", "请在「设置」页点击「官方安装」，安装完成后点「选择路径」或重启启动器。" }
-            });
+            SendToUi(new Dictionary<string, object> { { "type", "showInfoModal" }, { "tone", "amber" }, { "title", "尚未找到 Google Cloud CLI" }, { "desc", "请在「设置」页点击「官方安装」，安装完成后点「选择路径」或重启启动器。" } });
             return false;
         }
         if (!config.IsConfigured())
         {
             SendToUi(new Dictionary<string, object> { { "type", "openTab" }, { "tab", "settings" } });
-            SendToUi(new Dictionary<string, object>
-            {
-                { "type", "showInfoModal" },
-                { "tone", "amber" },
-                { "title", "请先填写实例配置" },
-                { "desc", "请在「设置」页填写 Google Cloud 项目 ID、可用区、实例名和 SSH 用户名后点击「保存配置」。" }
-            });
+            SendToUi(new Dictionary<string, object> { { "type", "showInfoModal" }, { "tone", "amber" }, { "title", "请先填写实例配置" }, { "desc", "请在「设置」页填写 Google Cloud 项目 ID、可用区、实例名和 SSH 用户名后点击「保存配置」。" } });
             return false;
         }
         return true;
@@ -1422,27 +1435,13 @@ internal sealed class LauncherForm : Form
 
     void Login()
     {
-        if (!LauncherLogic.ValidCloud(gcloud))
-        {
-            gcloud = LauncherLogic.FindCloud();
-            PushSdk();
-        }
+        if (!LauncherLogic.ValidCloud(gcloud)) { gcloud = LauncherLogic.FindCloud(); PushSdk(); }
         if (gcloud == null)
         {
-            SendToUi(new Dictionary<string, object>
-            {
-                { "type", "showInfoModal" },
-                { "tone", "amber" },
-                { "title", "尚未找到 Google Cloud CLI" },
-                { "desc", "请先安装 Google Cloud CLI，完成后再点「Google 登录」。" }
-            });
+            SendToUi(new Dictionary<string, object> { { "type", "showInfoModal" }, { "tone", "amber" }, { "title", "尚未找到 Google Cloud CLI" }, { "desc", "请先安装 Google Cloud CLI，完成后再点「Google 登录」。" } });
             return;
         }
-        Process.Start(new ProcessStartInfo("cmd.exe", LauncherLogic.VisibleCommand(gcloud, "auth login"))
-        {
-            UseShellExecute = true,
-            WindowStyle = ProcessWindowStyle.Normal
-        });
+        Process.Start(new ProcessStartInfo("cmd.exe", LauncherLogic.VisibleCommand(gcloud, "auth login")) { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Normal });
         AddLog("info", "已打开登录窗口，请在浏览器授权后关闭命令行并点击「刷新」。");
     }
 
@@ -1480,35 +1479,66 @@ internal sealed class LauncherForm : Form
             p.Start();
             var output = p.StandardOutput.ReadToEndAsync();
             var err = p.StandardError.ReadToEndAsync();
-            if (!p.WaitForExit(timeout))
-            {
-                try { p.Kill(); } catch { }
-                throw new TimeoutException("Google Cloud 命令超时，请检查网络后点击「刷新」。");
-            }
+            if (!p.WaitForExit(timeout)) { try { p.Kill(); } catch { } throw new TimeoutException("Google Cloud 命令超时，请检查网络后点击「刷新」。"); }
             Task.WaitAll(output, err);
-            if (p.ExitCode != 0)
-                throw new InvalidOperationException("Google Cloud 命令失败：" + LauncherLogic.TrimLog(err.Result));
+            if (p.ExitCode != 0) throw new InvalidOperationException("Google Cloud 命令失败：" + LauncherLogic.TrimLog(err.Result));
             return output.Result.Trim();
         }
     }
 
-    VmInfo Describe()
+    VmInfo Describe(string zoneOverride = null, bool autoDiscover = true)
     {
-        var raw = Gcloud("compute instances describe " + config.instanceName + LauncherLogic.CommonArgs(config) + " --format=\"value[separator=|](status,networkInterfaces[0].accessConfigs[0].natIP,lastStartTimestamp,scheduling.maxRunDuration.seconds)\"", 45000);
-        var info = LauncherLogic.ParseVm(raw);
-        mayBeRunning = info.State != "TERMINATED" && info.State != "SUSPENDED";
-        maxRunSeconds = info.MaxRunSeconds;
-
-        if (info.State == "RUNNING")
+        string zone = String.IsNullOrWhiteSpace(zoneOverride) ? config.zone : zoneOverride.Trim();
+        string raw;
+        try
         {
-            if (info.LastStartUtc.HasValue)
-                runningSinceMs = LauncherLogic.ToUnixMs(info.LastStartUtc.Value);
-            else if (!runningSinceMs.HasValue)
-                runningSinceMs = LauncherLogic.ToUnixMs(DateTime.UtcNow);
+            raw = Gcloud("compute instances describe " + config.instanceName + LauncherLogic.CommonArgs(config, zone)
+                + " --format=\"value[separator=|](status,networkInterfaces[0].accessConfigs[0].natIP,lastStartTimestamp,scheduling.maxRunDuration.seconds,machineType,scheduling.provisioningModel)\"", 45000);
         }
-        else if (info.State == "TERMINATED" || info.State == "SUSPENDED")
+        catch (Exception ex)
         {
-            runningSinceMs = null;
+            if (autoDiscover && zoneOverride == null && ex.Message.IndexOf("was not found", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string found = Gcloud("compute instances list --project=" + config.projectId + " --filter=\"name=" + config.instanceName + "\" --format=\"value(zone)\" --quiet", 45000);
+                var foundZone = found.Split(new[] { '\r', '\n', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)
+                    .Select(z => LauncherLogic.ExtractShortName(z)).FirstOrDefault();
+                if (!String.IsNullOrWhiteSpace(foundZone) && !String.Equals(foundZone, zone, StringComparison.OrdinalIgnoreCase))
+                {
+                    AddLog("info", "已在可用区 " + foundZone + " 自动找回实例并更新配置。");
+                    config.zone = foundZone;
+                    PersistConfigSilently();
+                    return Describe(foundZone, false);
+                }
+            }
+            throw;
+        }
+
+        var info = LauncherLogic.ParseVm(raw);
+        if (zoneOverride == null)
+        {
+            mayBeRunning = info.State != "TERMINATED" && info.State != "SUSPENDED";
+            maxRunSeconds = info.MaxRunSeconds;
+            bool changed = false;
+            if (!String.IsNullOrWhiteSpace(info.MachineType) && !String.Equals(config.machineType, info.MachineType, StringComparison.OrdinalIgnoreCase))
+            {
+                config.machineType = info.MachineType;
+                changed = true;
+            }
+            string pm = LauncherLogic.NormalizeModel(info.ProvisioningModel);
+            if (!String.Equals(config.provisioningModel, pm, StringComparison.OrdinalIgnoreCase))
+            {
+                config.provisioningModel = pm;
+                config.hourlyCostUsd = LauncherLogic.EstimateHourlyUsd(config.machineType, pm, config.hourlyCostUsd);
+                changed = true;
+            }
+            if (changed) PersistConfigSilently();
+
+            if (info.State == "RUNNING")
+            {
+                if (info.LastStartUtc.HasValue) runningSinceMs = LauncherLogic.ToUnixMs(info.LastStartUtc.Value);
+                else if (!runningSinceMs.HasValue) runningSinceMs = LauncherLogic.ToUnixMs(DateTime.UtcNow);
+            }
+            else if (info.State == "TERMINATED" || info.State == "SUSPENDED") runningSinceMs = null;
         }
         return info;
     }
@@ -1520,19 +1550,27 @@ internal sealed class LauncherForm : Form
         busy = true;
         Task.Run(delegate
         {
-            try
+            try { action(); }
+            catch (StockoutException sex)
             {
-                action();
+                AddLog("warn", "可用区缺货：" + LauncherLogic.TrimLog(sex.Message));
+                PushState("stopped", "当前可用区暂时缺货", config.zone + " 暂无 " + config.machineType + " (" + config.provisioningModel + ") 库存，可尝试自动换区或切按需版。", false, 0, 0);
+                SendToUi(new Dictionary<string, object>
+                {
+                    { "type", "showStockoutModal" },
+                    { "zone", config.zone },
+                    { "machineType", config.machineType },
+                    { "provisioningModel", config.provisioningModel },
+                    { "standardPrice", LauncherLogic.EstimateHourlyUsd(config.machineType, "STANDARD", config.hourlyCostUsd) },
+                    { "spotPrice", LauncherLogic.EstimateHourlyUsd(config.machineType, "SPOT", config.hourlyCostUsd) }
+                });
             }
             catch (Exception ex)
             {
                 AddLog("error", "错误：" + LauncherLogic.TrimLog(ex.Message));
                 PushState("error", "操作未完成", "请切换到「日志」页查看详情，或重试操作。", false, 0, 0);
             }
-            finally
-            {
-                busy = false;
-            }
+            finally { busy = false; }
         });
     }
 
@@ -1558,17 +1596,14 @@ internal sealed class LauncherForm : Form
                     { "ramUsedGb", Math.Round(stats.RamUsedGb, 2) }
                 });
             }
-            else
-            {
-                PushState("running", "已开机，等待连接", "云端已运行中，点击下方按钮建立私有隧道。", false, 0, 0);
-            }
-            AddLog("ok", "状态：RUNNING" + (v.IP == null ? "" : "（动态 IP 已就绪）"));
+            else PushState("running", "已开机，等待连接", "云端已运行中，点击下方按钮建立私有隧道。", false, 0, 0);
+            AddLog("ok", "状态：RUNNING（" + config.zone + " · " + config.machineType + " · " + config.provisioningModel + "）");
         }
         else if (v.State == "TERMINATED" || v.State == "SUSPENDED")
         {
             tunnelConnected = false;
             PushState("stopped", "云服务器已停止", "现在不扣 GPU 费用，点击下方按钮即可一键开机。", false, 0, 0);
-            AddLog("info", "状态：" + v.State + "（未产生计算费用）");
+            AddLog("info", "状态：" + v.State + "（" + config.zone + " · " + config.machineType + " · " + config.provisioningModel + "）");
         }
         else
         {
@@ -1578,9 +1613,10 @@ internal sealed class LauncherForm : Form
         }
     }
 
-    static string FormatDurationLabel(int hours)
+    static string FormatDurationLabel(int seconds)
     {
-        return hours == 0 ? "不限时（需手动关机）" : hours + " 小时";
+        if (seconds <= 0) return "不限时（需手动关机）";
+        return seconds % 3600 == 0 ? (seconds / 3600) + " 小时" : Math.Round(seconds / 60.0) + " 分钟";
     }
 
     void UpdateMaxRunDuration(int hours)
@@ -1589,35 +1625,156 @@ internal sealed class LauncherForm : Form
         var v = Describe();
         if (v.State != "TERMINATED")
         {
-            var uiState = tunnelConnected ? "connected" : "running";
-            PushState(uiState, "请先停止虚拟机", "Google Cloud 要求在关机状态下才能修改自动停机时长。", false, 0, 0);
-            AddLog("warn", "修改自动关机时长被拒绝：当前状态为 " + v.State + "，请先停止虚拟机。");
-            SendToUi(new Dictionary<string, object>
-            {
-                { "type", "showInfoModal" },
-                { "tone", "amber" },
-                { "title", "需要关机后才能修改" },
-                { "desc", "Google Cloud 限制必须在实例已停止（TERMINATED）状态下修改自动关机时长。\n\n请先点击「停止虚拟机」，再回来调整时长。" }
-            });
+            PushState(tunnelConnected ? "connected" : "running", "请先停止虚拟机", "Google Cloud 要求在关机状态下才能修改自动停机时长。", false, 0, 0);
+            SendToUi(new Dictionary<string, object> { { "type", "showInfoModal" }, { "tone", "amber" }, { "title", "需要关机后才能修改" }, { "desc", "Google Cloud 限制必须在实例已停止（TERMINATED）状态下修改自动关机时长。" } });
+            return;
+        }
+        Gcloud(LauncherLogic.BuildSetSchedulingArgs(config, config.provisioningModel, hours * 3600), 60000);
+        var verified = Describe();
+        var label = FormatDurationLabel(verified.MaxRunSeconds);
+        PushState("stopped", "云服务器已停止", "自动关机保护已设为：" + label + "。现在不扣 GPU 费用。", false, 0, 0);
+        AddLog("ok", "已更新云端自动关机时长：" + label + "（停机不删盘）。");
+        SendToUi(new Dictionary<string, object> { { "type", "toast" }, { "message", "已设为 " + (hours == 0 ? "不限时" : hours + " 小时自动关机") } });
+    }
+
+    void UpdateInstanceConfig(string targetMachineType, string targetModel, bool startAfter)
+    {
+        string mt = (targetMachineType ?? config.machineType).Trim();
+        if (!LauncherLogic.AllowedG2Types.Contains(mt))
+            throw new ArgumentException("仅支持切换单卡 L4 规格：g2-standard-4 / 8 / 12 / 16");
+        string pm = LauncherLogic.NormalizeModel(targetModel);
+
+        PushState("busy", "正在校验实例状态…", "准备更新规格/计费模式，保留全部磁盘与数据。", true, 1, 20);
+        var v = Describe();
+        if (v.State != "TERMINATED")
+        {
+            PushState(tunnelConnected ? "connected" : "running", "请先停止虚拟机", "必须关机后才能切换机型规格或计费模式。", false, 0, 0);
+            SendToUi(new Dictionary<string, object> { { "type", "showInfoModal" }, { "tone", "amber" }, { "title", "需要关机后才能切换配置" }, { "desc", "Google Cloud 限制必须在已停止（TERMINATED）状态下切换机型规格或 Spot/按需模式。" } });
             return;
         }
 
-        Gcloud(LauncherLogic.BuildSetSchedulingArgs(config, hours), 60000);
-        var verified = Describe();
-        maxRunSeconds = verified.MaxRunSeconds;
-        var label = verified.MaxRunSeconds == 0
-            ? "不限时（需手动关机）"
-            : (verified.MaxRunSeconds % 3600 == 0
-                ? (verified.MaxRunSeconds / 3600) + " 小时"
-                : Math.Round(verified.MaxRunSeconds / 60.0) + " 分钟");
-
-        PushState("stopped", "云服务器已停止", "自动关机保护已设为：" + label + "。现在不扣 GPU 费用。", false, 0, 0);
-        AddLog("ok", "已更新云端自动关机时长：" + label + "（停机不删盘）。");
-        SendToUi(new Dictionary<string, object>
+        if (!String.Equals(mt, v.MachineType, StringComparison.OrdinalIgnoreCase))
         {
-            { "type", "toast" },
-            { "message", "已设为 " + (hours == 0 ? "不限时" : hours + " 小时自动关机") }
-        });
+            PushState("busy", "正在切换机型规格…", v.MachineType + " → " + mt + "（保留全部磁盘）。", true, 1, 45);
+            Gcloud(LauncherLogic.BuildSetMachineTypeArgs(config, mt), 60000);
+            AddLog("ok", "已切换机型规格：" + v.MachineType + " → " + mt);
+        }
+
+        if (!String.Equals(pm, LauncherLogic.NormalizeModel(v.ProvisioningModel), StringComparison.OrdinalIgnoreCase))
+        {
+            PushState("busy", "正在切换计费模式…", v.ProvisioningModel + " → " + pm + "（保留原有停机保护）。", true, 1, 70);
+            Gcloud(LauncherLogic.BuildSetSchedulingArgs(config, pm, v.MaxRunSeconds), 60000);
+            AddLog("ok", "已切换计费模式：" + v.ProvisioningModel + " → " + pm);
+        }
+
+        config.machineType = mt;
+        config.provisioningModel = pm;
+        config.hourlyCostUsd = LauncherLogic.EstimateHourlyUsd(mt, pm, config.hourlyCostUsd);
+        PersistConfigSilently();
+        Describe();
+
+        if (startAfter) { StartVm(null); return; }
+        PushState("stopped", "云服务器已停止", "已更新为 " + config.machineType + " · " + config.provisioningModel + "（预计 $" + config.hourlyCostUsd.ToString("0.00") + "/h）。", false, 0, 0);
+        SendToUi(new Dictionary<string, object> { { "type", "toast" }, { "message", "已切换为 " + config.machineType + " · " + config.provisioningModel } });
+    }
+
+    void MigrateZone(string targetZone, bool autoPick)
+    {
+        PushState("busy", "1/3 检查迁移前提…", "确认原实例已关机，不会丢失磁盘数据。", true, 1, 10);
+        var v = Describe();
+        if (v.State != "TERMINATED")
+        {
+            PushState(tunnelConnected ? "connected" : "running", "请先停止虚拟机", "无损换区前必须确保实例处于已关机状态。", false, 0, 0);
+            SendToUi(new Dictionary<string, object> { { "type", "showInfoModal" }, { "tone", "amber" }, { "title", "需要关机后才能换区" }, { "desc", "为确保磁盘数据完整，请先点击「停止虚拟机」，再执行无损换区。" } });
+            return;
+        }
+
+        string oldZone = config.zone;
+        string region = LauncherLogic.ExtractRegion(oldZone);
+        List<string> candidates = (autoPick || String.IsNullOrWhiteSpace(targetZone))
+            ? QueryCandidateZones(oldZone, v.MachineType, false)
+            : new List<string> { targetZone.Trim() };
+
+        candidates = candidates.Where(z => !String.Equals(z, oldZone, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (candidates.Count == 0)
+            throw new InvalidOperationException("同区域 " + region + " 未找到其他支持 " + v.MachineType + " 的可用区。");
+
+        string imgName = "tmp-move-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+        bool imgCreated = false;
+        string chosenZone = null;
+
+        try
+        {
+            AddLog("info", "开始无损换区：" + oldZone + " → 候选 [" + String.Join(", ", candidates) + "]");
+            PushState("busy", "1/3 正在制作临时镜像…", "备份磁盘与 SSH 配置（约 1–3 分钟），请勿关闭窗口。", true, 1, 25);
+            Gcloud("compute machine-images create " + imgName + " --project=" + config.projectId + " --source-instance=" + config.instanceName + " --source-instance-zone=" + oldZone + " --storage-location=" + region + " --quiet", 600000);
+            imgCreated = true;
+            AddLog("ok", "临时机器镜像已创建：" + imgName);
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                string tz = candidates[i];
+                int pct = 45 + (int)Math.Round(((i + 1) / (double)candidates.Count) * 30.0);
+                PushState("busy", "2/3 尝试在新可用区创建…", "正在尝试 " + tz + "（" + (i + 1) + "/" + candidates.Count + "），原实例仍安全保留。", true, 2, pct);
+                try
+                {
+                    Gcloud(LauncherLogic.BuildCreateFromMachineImageArgs(config, tz, imgName, v.MachineType, v.ProvisioningModel, v.MaxRunSeconds), 300000);
+                    chosenZone = tz;
+                    AddLog("ok", "已在新可用区成功创建实例：" + tz);
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    if (LauncherLogic.IsStockoutError(ex.Message)) { AddLog("warn", "可用区 " + tz + " 也缺货，继续尝试下一个…"); continue; }
+                    throw;
+                }
+            }
+
+            if (chosenZone == null)
+                throw new StockoutException("同区域所有候选可用区均暂时缺货（" + String.Join(", ", candidates) + "）。原实例已完好保留在 " + oldZone + "。");
+
+            PushState("busy", "3/3 等待新实例就绪并清理旧盘…", "确认 " + chosenZone + " 已进入 RUNNING 后才释放旧区实例。", true, 3, 82);
+            VmInfo newVm = null;
+            var until = DateTime.UtcNow.AddSeconds(120);
+            do
+            {
+                newVm = Describe(chosenZone, false);
+                if (newVm.State == "RUNNING" && newVm.IP != null) break;
+                Thread.Sleep(3000);
+            } while (DateTime.UtcNow < until);
+
+            if (newVm == null || newVm.State != "RUNNING" || newVm.IP == null)
+                throw new InvalidOperationException("新可用区实例已创建但尚未取得 IP，已暂缓删除旧区实例以防数据丢失。请前往控制台确认。");
+
+            try
+            {
+                Gcloud("compute instances delete " + config.instanceName + LauncherLogic.CommonArgs(config, oldZone), 180000);
+                AddLog("ok", "已清理旧可用区原实例：" + oldZone);
+            }
+            catch (Exception delEx) { AddLog("warn", "新实例已就绪，但自动删除旧区实例失败，请手动检查 " + oldZone + "：" + LauncherLogic.TrimLog(delEx.Message)); }
+
+            config.zone = chosenZone;
+            config.machineType = v.MachineType;
+            config.provisioningModel = LauncherLogic.NormalizeModel(v.ProvisioningModel);
+            PersistConfigSilently();
+            maxRunSeconds = v.MaxRunSeconds;
+            runningSinceMs = newVm.LastStartUtc.HasValue ? LauncherLogic.ToUnixMs(newVm.LastStartUtc.Value) : LauncherLogic.ToUnixMs(DateTime.UtcNow);
+            mayBeRunning = true;
+
+            ConnectTunnelAndOpen(newVm.IP);
+        }
+        finally
+        {
+            if (imgCreated)
+            {
+                try
+                {
+                    Gcloud("compute machine-images delete " + imgName + " --project=" + config.projectId + " --quiet", 180000);
+                    AddLog("ok", "已自动删除临时镜像：" + imgName);
+                }
+                catch (Exception imgEx) { AddLog("warn", "清理临时镜像失败（请手动删除以避免存储费）：" + imgName + " - " + LauncherLogic.TrimLog(imgEx.Message)); }
+            }
+        }
     }
 
     void StartVm(int? desiredHours)
@@ -1632,21 +1789,29 @@ internal sealed class LauncherForm : Form
         {
             if (desiredHours.HasValue && desiredHours.Value * 3600 != v.MaxRunSeconds)
             {
-                PushState("busy", "1/3 正在调整自动关机时长…", "设置本轮最长运行：" + FormatDurationLabel(desiredHours.Value) + "。", true, 1, 26);
-                Gcloud(LauncherLogic.BuildSetSchedulingArgs(config, desiredHours.Value), 60000);
+                PushState("busy", "1/3 正在调整自动关机时长…", "设置本轮最长运行：" + FormatDurationLabel(desiredHours.Value * 3600) + "。", true, 1, 26);
+                Gcloud(LauncherLogic.BuildSetSchedulingArgs(config, v.ProvisioningModel, desiredHours.Value * 3600), 60000);
                 maxRunSeconds = desiredHours.Value * 3600;
-                AddLog("ok", "已更新开机时长限制为：" + FormatDurationLabel(desiredHours.Value));
+                AddLog("ok", "已更新开机时长限制为：" + FormatDurationLabel(maxRunSeconds));
             }
             mayBeRunning = true;
             runningSinceMs = LauncherLogic.ToUnixMs(DateTime.UtcNow);
-            AddLog("info", "正在启动 " + config.instanceName + " ...");
+            AddLog("info", "正在启动 " + config.instanceName + "（" + config.zone + " · " + config.machineType + " · " + config.provisioningModel + "）…");
             PushState("busy", "1/3 正在开机…", "等待 Google Cloud 分配 GPU 实例，约需 30–60 秒。", true, 1, 36);
-            Gcloud("compute instances start " + config.instanceName + LauncherLogic.CommonArgs(config), 300000);
+            try
+            {
+                Gcloud("compute instances start " + config.instanceName + LauncherLogic.CommonArgs(config), 300000);
+            }
+            catch (Exception ex)
+            {
+                mayBeRunning = false;
+                runningSinceMs = null;
+                if (LauncherLogic.IsStockoutError(ex.Message)) throw new StockoutException(ex.Message);
+                throw;
+            }
         }
         else if (v.State != "RUNNING" && v.State != "PROVISIONING" && v.State != "STAGING")
-        {
             throw new InvalidOperationException("当前状态为 " + v.State + "，请稍后再试。");
-        }
 
         PushState("busy", "2/3 获取动态 IP…", "正在等待虚拟机网络与 SSH 就绪。", true, 2, 62);
         var until = DateTime.UtcNow.AddSeconds(100);
@@ -1660,36 +1825,28 @@ internal sealed class LauncherForm : Form
         if (v.State != "RUNNING" || v.IP == null)
             throw new InvalidOperationException("虚拟机尚未获得可用 IP，请点「刷新」或「停止虚拟机」。");
 
+        ConnectTunnelAndOpen(v.IP);
+    }
+
+    void ConnectTunnelAndOpen(string ip)
+    {
         var readyStats = LauncherLogic.FetchSystemStatsSync(config.UiUrl, 1600);
-        if (readyStats.Connected)
-        {
-            FinishStarted(readyStats);
-            return;
-        }
+        if (readyStats.Connected) { FinishStarted(readyStats); return; }
         if (LauncherLogic.PortInUse(config.localPort))
             throw new InvalidOperationException("本机 " + config.localPort + " 端口被占用，请先关闭旧窗口或旧 SSH 连接。");
 
         PushState("busy", "3/3 建立私有隧道…", "加密通道已发起，正在等待 ComfyUI 服务响应。", true, 3, 84);
-        until = DateTime.UtcNow.AddSeconds(120);
+        var until = DateTime.UtcNow.AddSeconds(120);
         do
         {
-            if (!IsTunnelAlive())
-            {
-                StartTunnel(v.IP);
-                Thread.Sleep(1800);
-            }
+            if (!IsTunnelAlive()) { StartTunnel(ip); Thread.Sleep(1800); }
             var st = LauncherLogic.FetchSystemStatsSync(config.UiUrl, 1800);
-            if (st.Connected)
-            {
-                FinishStarted(st);
-                return;
-            }
+            if (st.Connected) { FinishStarted(st); return; }
             Thread.Sleep(2000);
         } while (DateTime.UtcNow < until);
 
         StopTunnelSafe();
-        string err;
-        lock (sshError) { err = LauncherLogic.TrimLog(sshError.ToString()); }
+        string err; lock (sshError) { err = LauncherLogic.TrimLog(sshError.ToString()); }
         throw new InvalidOperationException("连接超时，实例可能仍在运行。" + (err.Length > 0 ? " SSH: " + err : ""));
     }
 
@@ -1697,9 +1854,7 @@ internal sealed class LauncherForm : Form
     {
         mayBeRunning = true;
         tunnelConnected = true;
-        if (!runningSinceMs.HasValue)
-            runningSinceMs = LauncherLogic.ToUnixMs(DateTime.UtcNow);
-
+        if (!runningSinceMs.HasValue) runningSinceMs = LauncherLogic.ToUnixMs(DateTime.UtcNow);
         PushState("connected", "ComfyUI 已就绪", "浏览器已打开 · 用完记得回来点「停止虚拟机」。", false, 0, 100);
         SendToUi(new Dictionary<string, object>
         {
@@ -1718,7 +1873,7 @@ internal sealed class LauncherForm : Form
     void StopVm(bool exitAfter)
     {
         PushState("busy", "正在停止虚拟机…", "等待 Google Cloud 确认关机（TERMINATED），请稍候。", true, 0, 55);
-        AddLog("info", "正在请求停止实例 " + config.instanceName + " ...");
+        AddLog("info", "正在请求停止实例 " + config.instanceName + "（" + config.zone + "）…");
         var v = Describe();
         if (v.State != "TERMINATED")
             Gcloud("compute instances stop " + config.instanceName + LauncherLogic.CommonArgs(config), 300000);
@@ -1735,12 +1890,7 @@ internal sealed class LauncherForm : Form
 
         if (exitAfter)
         {
-            try
-            {
-                if (!IsDisposed && IsHandleCreated)
-                    BeginInvoke(new Action(StartSmoothExit));
-            }
-            catch { }
+            try { if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(StartSmoothExit)); } catch { }
         }
     }
 }

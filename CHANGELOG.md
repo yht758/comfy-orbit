@@ -5,6 +5,14 @@ All notable changes to **ComfyOrbit** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.1.0] - 2026-12-28
+
+### Added
+- **On-Demand Instance Spec & Provisioning Model Switching**: Switch single-GPU L4 machine types (`g2-standard-4 / 8 / 12 / 16`) and toggle `SPOT` ↔ `STANDARD` in place while stopped, preserving persistent disks and enforcing `STOP` termination policy.
+- **Lossless Zone Migration & Stockout Auto-Fallback**: Automatically detects GCP `stockout` / `ZONE_RESOURCE_POOL_EXHAUSTED` errors on boot and offers one-click actions to migrate via temporary regional machine image to an available sibling zone (keeping Spot, cleaning up the old instance only after the new VM reaches `RUNNING`, and always deleting the temporary image in `finally`), or switch to `STANDARD` on-demand and boot immediately.
+- **Cross-Zone Auto-Discovery**: Automatically locates the VM via `instances list` if its zone changes externally and syncs `zone` / `machineType` / `provisioningModel` to `config.json`.
+- **Expanded Self-Tests**: Added unit checks for region/URL parsing, stockout detection, `set-machine-type`, `set-scheduling` (SPOT & STANDARD × limited/unlimited), and machine-image migration argument builders.
+
 ## [v1.0.0] - 2026-12-28
 
 ### Added

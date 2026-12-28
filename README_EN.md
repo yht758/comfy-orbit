@@ -46,6 +46,7 @@
 - **Tiny Native Footprint**: ~145 KB x64 executable powered by Windows `.NET Framework 4.x` + `Edge WebView2` — fully offline single-file UI, zero Electron bloat.
 - **Zero Public Ports & No Static IP Needed**: Dynamically resolves your VM's ephemeral IP via `gcloud`, then opens a loopback-only OpenSSH tunnel (`127.0.0.1`) with `StrictHostKeyChecking=yes` and `HostKeyAlias`.
 - **Customizable Auto-Shutdown Guard**: Pick `1h / 2h / 4h / 6h / 8h / 12h / 24h`, custom `1–24` integer hours, or unlimited. Update it before boot directly inside the start confirmation dialog; always enforces `--instance-termination-action=STOP` (never `DELETE`).
+- **On-Demand Spec Switching & Lossless Zone Migration** *(v1.1.0)*: Switch single-GPU L4 machine types (`g2-standard-4/8/12/16`) and toggle `SPOT` ↔ `STANDARD` in place while stopped. Automatically detects GCP `stockout` errors on boot and offers one-click migration via temporary regional machine image to an available sibling zone (only deletes old instance after the new VM is `RUNNING`, and always cleans up temporary images in `finally`), or switching to `STANDARD` on-demand.
 - **Live Telemetry & Cost Estimation**: Polls `/system_stats` every 4 seconds asynchronously for VRAM and RAM bars across any CUDA GPU, tracks real uptime and shutdown countdown from GCP `lastStartTimestamp`, and estimates session spend.
 - **Zero-Lag Exit**: Non-blocking close flow with a 130 ms fade-out animation and background async SSH cleanup.
 - **GUI Config & Built-in Diagnostics**: Configure project, zone, instance name, SSH user, key files, ports, hourly rate, billing ID, and provisioning model (`SPOT` / `STANDARD`) from the Settings tab.
@@ -88,7 +89,7 @@ flowchart LR
 - An SSH private key and verified `known_hosts` file (a restricted port-forwarding-only key is strongly recommended).
 
 ### Option A: Download Release (Recommended)
-1. Download `ComfyOrbit-v1.0.0-win-x64.zip` from [**Releases**](https://github.com/yht758/comfy-orbit/releases/latest).
+1. Download `ComfyOrbit-v1.1.0-win-x64.zip` from [**Releases**](https://github.com/yht758/comfy-orbit/releases/latest).
 2. Extract and run `ComfyOrbit.exe` (optionally verify integrity using `SHA256SUMS.txt`).
 3. Open **Settings**, complete `gcloud` login if needed, fill in your instance & SSH details, and click **Save**.
 
@@ -117,6 +118,7 @@ Portable `config.json` next to `ComfyOrbit.exe` takes precedence; otherwise `%LO
 | `projectId` | `string` | `""` | GCP project ID (required) |
 | `zone` | `string` | `"asia-northeast1-c"` | Compute Engine zone (required) |
 | `instanceName` | `string` | `""` | VM instance name (required) |
+| `machineType` | `string` | `"g2-standard-4"` | Machine type (`g2-standard-4/8/12/16` switchable via GUI) |
 | `sshUser` | `string` | `""` | SSH username on the VM (required) |
 | `sshKeyPath` | `string` | `""` | Local SSH private key path |
 | `knownHostsPath` | `string` | `""` | Local `known_hosts` verification file path |
