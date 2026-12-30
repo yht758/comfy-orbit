@@ -106,11 +106,11 @@ flowchart LR
 4. **SSH 材料**：本机已准备好 SSH 私钥和对应的 `known_hosts` 校验文件（强烈建议使用无 shell 权限的受限转发密钥，参考下方折叠说明）。
 
 ### 方式一：下载开箱即用版（推荐）
-1. 前往 [**Releases**](https://github.com/yht758/comfy-orbit/releases/latest) 下载 `ComfyOrbit-v1.1.0-win-x64.zip`。
+1. 前往 [**Releases**](https://github.com/yht758/comfy-orbit/releases/latest) 下载 `ComfyOrbit-v1.1.1-win-x64.zip`。
 2. 解压到任意英文或中文目录（建议 D 盘），双击运行 `ComfyOrbit.exe`。
 3. 可选：使用 `SHA256SUMS.txt` 校验压缩包完整性：
    ```powershell
-   Get-FileHash .\ComfyOrbit-v1.1.0-win-x64.zip -Algorithm SHA256
+   Get-FileHash .\ComfyOrbit-v1.1.1-win-x64.zip -Algorithm SHA256
    ```
 
 ### 方式二：从源码一键构建

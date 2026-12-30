@@ -197,6 +197,12 @@ internal sealed class StockoutException : Exception
 internal static class LauncherLogic
 {
     internal const string InstallerUrl = "https://dl.google.com/dl/cloudsdk/channels/rapid/GoogleCloudSDKInstaller.exe";
+
+    static LauncherLogic()
+    {
+        try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }
+    }
+
     internal static readonly string[] AllowedG2Types = { "g2-standard-4", "g2-standard-8", "g2-standard-12", "g2-standard-16" };
     internal static readonly string AppDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ComfyOrbit");
     internal static readonly string PortableConfigPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json");
@@ -394,6 +400,7 @@ internal static class LauncherLogic
         var sb = new StringBuilder();
         sb.Append("compute instances set-scheduling ").Append(cfg.instanceName).Append(CommonArgs(cfg));
         sb.Append(" --provisioning-model=").Append(pm);
+        sb.Append(pm == "SPOT" ? " --preemptible" : " --no-preemptible");
         sb.Append(" --maintenance-policy=TERMINATE --no-restart-on-failure");
         if (pm == "SPOT")
         {
@@ -407,6 +414,41 @@ internal static class LauncherLogic
             else sb.Append(" --clear-instance-termination-action --clear-max-run-duration");
         }
         return sb.ToString();
+    }
+
+    internal static string BuildSetSchedulingJson(string model, int maxRunSeconds)
+    {
+        if (maxRunSeconds < 0 || maxRunSeconds > 86400)
+            throw new ArgumentOutOfRangeException("maxRunSeconds", "自动关机时长须为 0（不限时）或 1–24 小时。");
+        string pm = NormalizeModel(model);
+        var body = new Dictionary<string, object>();
+        body["provisioningModel"] = pm;
+        body["preemptible"] = (pm == "SPOT");
+        body["onHostMaintenance"] = "TERMINATE";
+        body["automaticRestart"] = false;
+        if (pm == "SPOT")
+        {
+            body["instanceTerminationAction"] = "STOP";
+            body["maxRunDuration"] = maxRunSeconds > 0
+                ? (object)new Dictionary<string, object> { { "seconds", maxRunSeconds.ToString() } }
+                : null;
+        }
+        else
+        {
+            // Explicitly pass null to clear Spot's leftover preemptionNoticeDuration
+            body["preemptionNoticeDuration"] = null;
+            if (maxRunSeconds > 0)
+            {
+                body["instanceTerminationAction"] = "STOP";
+                body["maxRunDuration"] = new Dictionary<string, object> { { "seconds", maxRunSeconds.ToString() } };
+            }
+            else
+            {
+                body["instanceTerminationAction"] = null;
+                body["maxRunDuration"] = null;
+            }
+        }
+        return new JavaScriptSerializer().Serialize(body);
     }
 
     internal static string BuildCreateFromMachineImageArgs(LauncherConfig cfg, string targetZone, string imgName, string machineType, string model, int maxRunSeconds)
@@ -432,6 +474,20 @@ internal static class LauncherLogic
         }
         sb.Append(" --quiet");
         return sb.ToString();
+    }
+
+    internal static List<string> ParseZonesList(string raw, string excludeZone)
+    {
+        var list = (raw ?? "")
+            .Split(new[] { ';', ',', '\r', '\n', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(z => ExtractShortName(z))
+            .Where(z => z.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(z => z)
+            .ToList();
+        if (!String.IsNullOrWhiteSpace(excludeZone))
+            list = list.Where(z => !String.Equals(z, excludeZone.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+        return list;
     }
 
     internal static string SshArgs(LauncherConfig cfg, string ip)
@@ -492,10 +548,16 @@ internal static class LauncherLogic
             var mt = ExtractShortName(parts[4]);
             if (mt.Length > 0) info.MachineType = mt;
         }
-        if (parts.Length > 5)
+        string pm = parts.Length > 5 ? parts[5].Trim() : "";
+        if (pm.Length > 0)
         {
-            var pm = parts[5].Trim();
-            if (pm.Length > 0) info.ProvisioningModel = NormalizeModel(pm);
+            info.ProvisioningModel = NormalizeModel(pm);
+        }
+        else if (parts.Length > 6)
+        {
+            string preemptRaw = parts[6].Trim();
+            if (preemptRaw.Length > 0)
+                info.ProvisioningModel = String.Equals(preemptRaw, "true", StringComparison.OrdinalIgnoreCase) ? "SPOT" : "STANDARD";
         }
         return info;
     }
@@ -672,16 +734,48 @@ internal static class LauncherLogic
             throw new Exception("BuildSetMachineTypeArgs failed");
 
         var sSpot4 = BuildSetSchedulingArgs(cfg, "SPOT", 14400);
-        if (!sSpot4.Contains("--provisioning-model=SPOT") || !sSpot4.Contains("--instance-termination-action=STOP") || !sSpot4.Contains("--max-run-duration=14400s") || sSpot4.Contains("DELETE"))
+        if (!sSpot4.Contains("--provisioning-model=SPOT") || !sSpot4.Contains("--preemptible") || !sSpot4.Contains("--instance-termination-action=STOP") || !sSpot4.Contains("--max-run-duration=14400s") || sSpot4.Contains("DELETE"))
             throw new Exception("BuildSetSchedulingArgs SPOT 4h failed");
 
         var sStd0 = BuildSetSchedulingArgs(cfg, "STANDARD", 0);
-        if (!sStd0.Contains("--clear-instance-termination-action --clear-max-run-duration") || !sStd0.Contains("--provisioning-model=STANDARD"))
+        if (!sStd0.Contains("--clear-instance-termination-action --clear-max-run-duration") || !sStd0.Contains("--provisioning-model=STANDARD") || !sStd0.Contains("--no-preemptible"))
             throw new Exception("BuildSetSchedulingArgs STANDARD unlimited failed");
 
+        var v5 = ParseVm("TERMINATED|||3600|g2-standard-8||false");
+        if (v5.ProvisioningModel != "STANDARD")
+            throw new Exception("ParseVm fallback preemptible=false failed");
+
+        var v6 = ParseVm("TERMINATED|||3600|g2-standard-8||true");
+        if (v6.ProvisioningModel != "SPOT")
+            throw new Exception("ParseVm fallback preemptible=true failed");
+
+        var jSpot4 = BuildSetSchedulingJson("SPOT", 14400);
+        if (!jSpot4.Contains("\"provisioningModel\":\"SPOT\"") || !jSpot4.Contains("\"preemptible\":true") || !jSpot4.Contains("\"instanceTerminationAction\":\"STOP\"") || !jSpot4.Contains("\"seconds\":\"14400\"") || jSpot4.Contains("DELETE"))
+            throw new Exception("BuildSetSchedulingJson SPOT 4h failed");
+
+        var jSpot0 = BuildSetSchedulingJson("SPOT", 0);
+        if (!jSpot0.Contains("\"maxRunDuration\":null") || !jSpot0.Contains("\"provisioningModel\":\"SPOT\"") || !jSpot0.Contains("\"preemptible\":true"))
+            throw new Exception("BuildSetSchedulingJson SPOT unlimited failed");
+
+        var jStd1 = BuildSetSchedulingJson("STANDARD", 3600);
+        if (!jStd1.Contains("\"provisioningModel\":\"STANDARD\"") || !jStd1.Contains("\"preemptible\":false") || !jStd1.Contains("\"preemptionNoticeDuration\":null") || !jStd1.Contains("\"instanceTerminationAction\":\"STOP\"") || !jStd1.Contains("\"seconds\":\"3600\"") || jStd1.Contains("DELETE"))
+            throw new Exception("BuildSetSchedulingJson STANDARD 1h failed");
+
+        var jStd0 = BuildSetSchedulingJson("STANDARD", 0);
+        if (!jStd0.Contains("\"preemptionNoticeDuration\":null") || !jStd0.Contains("\"instanceTerminationAction\":null") || !jStd0.Contains("\"maxRunDuration\":null") || !jStd0.Contains("\"preemptible\":false"))
+            throw new Exception("BuildSetSchedulingJson STANDARD unlimited failed");
+
         var cr = BuildCreateFromMachineImageArgs(cfg, "asia-northeast1-a", "tmp-img-1", "g2-standard-4", "SPOT", 3600);
-        if (!cr.Contains("--source-machine-image=tmp-img-1") || !cr.Contains("--zone=asia-northeast1-a") || !cr.Contains("--instance-termination-action=STOP") || cr.Contains("DELETE"))
-            throw new Exception("BuildCreateFromMachineImageArgs failed");
+        if (!cr.Contains("--source-machine-image=tmp-img-1") || !cr.Contains("--zone=asia-northeast1-a") || !cr.Contains("--provisioning-model=SPOT") || cr.Contains("--preemptible") || cr.Contains("--no-preemptible") || !cr.Contains("--instance-termination-action=STOP") || cr.Contains("DELETE"))
+            throw new Exception("BuildCreateFromMachineImageArgs SPOT failed");
+
+        var crStd = BuildCreateFromMachineImageArgs(cfg, "asia-northeast1-a", "tmp-img-1", "g2-standard-4", "STANDARD", 3600);
+        if (!crStd.Contains("--provisioning-model=STANDARD") || crStd.Contains("--preemptible") || crStd.Contains("--no-preemptible"))
+            throw new Exception("BuildCreateFromMachineImageArgs STANDARD failed");
+
+        var parsedZones = ParseZonesList("https://www.googleapis.com/compute/v1/projects/p/zones/asia-northeast1-a;https://www.googleapis.com/compute/v1/projects/p/zones/asia-northeast1-b;https://www.googleapis.com/compute/v1/projects/p/zones/asia-northeast1-c", "asia-northeast1-c");
+        if (parsedZones.Count != 2 || parsedZones[0] != "asia-northeast1-a" || parsedZones[1] != "asia-northeast1-b")
+            throw new Exception("ParseZonesList failed");
 
         var stL4 = ParseSystemStats("{\"system\":{\"ram_total\":17179869184,\"ram_free\":10737418240},\"devices\":[{\"name\":\"cuda:0 NVIDIA L4 : cudaMallocAsync\",\"vram_total\":24152899584,\"vram_free\":12076449792}]}");
         if (!stL4.Connected || stL4.GpuName != "NVIDIA L4" || Math.Abs(stL4.VramUsedGb - 11.24) > 0.1 || Math.Abs(stL4.RamUsedGb - 6.0) > 0.1)
@@ -737,6 +831,8 @@ internal sealed class LauncherForm : Form
     volatile bool mayBeRunning;
     volatile bool tunnelConnected;
     volatile bool webReady;
+    string lastKnownVmState = "";
+    bool zonesPrefetched;
     bool exiting;
     bool allowClose;
     bool finishStarted;
@@ -962,6 +1058,7 @@ internal sealed class LauncherForm : Form
             { "runningSinceMs", runningSinceMs },
             { "maxRunSeconds", maxRunSeconds },
             { "tunnelConnected", tunnelConnected },
+            { "mayBeRunning", mayBeRunning },
             { "zone", config.zone },
             { "machineType", config.machineType },
             { "provisioningModel", config.provisioningModel },
@@ -1215,7 +1312,7 @@ internal sealed class LauncherForm : Form
             { "logs", logsCopy }
         });
 
-        AddLog("info", "ComfyOrbit v1.1.0 已就绪。尚未执行开机或创建云端资源。");
+        AddLog("info", "ComfyOrbit v1.1.1 已就绪。尚未执行开机或创建云端资源。");
 
         if (isPreview)
         {
@@ -1355,7 +1452,24 @@ internal sealed class LauncherForm : Form
                     { "ramUsedGb", Math.Round(stats.RamUsedGb, 2) }
                 });
                 if (!busy && currentUiState == "connected" && !stats.Connected)
-                    PushState("running", "已开机，连接已断开", "云端仍在运行计费中，可点击重新建立私有连接。", false, 0, 0);
+                {
+                    VmInfo check = null;
+                    try { check = Describe(); } catch { }
+                    if (busy) return;
+                    if (check != null && (check.State == "TERMINATED" || check.State == "SUSPENDED"))
+                    {
+                        StopTunnelSafe();
+                        mayBeRunning = false;
+                        tunnelConnected = false;
+                        runningSinceMs = null;
+                        PushState("stopped", "云服务器已停止", "检测到云端实例已停机（可能已达自动关机时限或被回收）。", false, 0, 0);
+                        AddLog("warn", "检测到云端实例已停机（" + check.State + "），已自动释放本地隧道。");
+                    }
+                    else
+                    {
+                        PushState("running", "已开机，连接已断开", "云端仍在运行计费中，可点击重新建立私有连接。", false, 0, 0);
+                    }
+                }
                 else if (!busy && currentUiState == "running" && stats.Connected)
                     PushState("connected", "ComfyUI 已就绪", "点击下方按钮即可打开网页开始使用。", false, 0, 100);
             }
@@ -1401,16 +1515,8 @@ internal sealed class LauncherForm : Form
     List<string> QueryCandidateZones(string baseZone, string machineType, bool includeCurrent)
     {
         string region = LauncherLogic.ExtractRegion(baseZone);
-        string raw = Gcloud("compute machine-types list --project=" + config.projectId + " --filter=\"name=" + machineType + " AND zone:" + region + "-*\" --format=\"value(zone)\" --quiet", 45000);
-        var list = raw.Split(new[] { '\r', '\n', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)
-            .Select(z => LauncherLogic.ExtractShortName(z))
-            .Where(z => z.Length > 0)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(z => z)
-            .ToList();
-        if (!includeCurrent)
-            list = list.Where(z => !String.Equals(z, baseZone, StringComparison.OrdinalIgnoreCase)).ToList();
-        return list;
+        string raw = Gcloud("compute regions describe " + region + " --project=" + config.projectId + " --format=\"value(zones)\" --quiet", 30000);
+        return LauncherLogic.ParseZonesList(raw, includeCurrent ? null : baseZone);
     }
 
     static void LaunchUrl(string url) { try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { } }
@@ -1472,8 +1578,12 @@ internal sealed class LauncherForm : Form
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
-            RedirectStandardError = true
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
         };
+        p.StartInfo.EnvironmentVariables["CLOUDSDK_CORE_DISABLE_PROMPTS"] = "1";
+        p.StartInfo.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
         using (p)
         {
             p.Start();
@@ -1486,6 +1596,126 @@ internal sealed class LauncherForm : Form
         }
     }
 
+    static string ExtractApiErrorMessage(string rawBody, string fallback)
+    {
+        if (!String.IsNullOrWhiteSpace(rawBody))
+        {
+            try
+            {
+                var root = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(rawBody);
+                if (root != null && root.ContainsKey("error"))
+                {
+                    var errObj = root["error"] as Dictionary<string, object>;
+                    if (errObj != null)
+                    {
+                        if (errObj.ContainsKey("message") && errObj["message"] != null)
+                            return Convert.ToString(errObj["message"]);
+                        if (errObj.ContainsKey("errors"))
+                        {
+                            var errs = errObj["errors"] as ArrayList;
+                            if (errs != null && errs.Count > 0)
+                            {
+                                var msgs = new List<string>();
+                                foreach (var item in errs)
+                                {
+                                    var d = item as Dictionary<string, object>;
+                                    if (d != null && d.ContainsKey("message") && d["message"] != null)
+                                        msgs.Add(Convert.ToString(d["message"]));
+                                }
+                                if (msgs.Count > 0) return String.Join("; ", msgs);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return LauncherLogic.TrimLog(rawBody);
+        }
+        return fallback;
+    }
+
+    Dictionary<string, object> SendComputeRequest(string method, string url, string token, string jsonBody, int timeoutMs = 30000)
+    {
+        var req = (HttpWebRequest)WebRequest.Create(url);
+        req.Method = method;
+        req.Timeout = timeoutMs;
+        req.ReadWriteTimeout = timeoutMs;
+        req.Headers["Authorization"] = "Bearer " + token;
+        if (jsonBody != null)
+        {
+            var bytes = Encoding.UTF8.GetBytes(jsonBody);
+            req.ContentType = "application/json; charset=utf-8";
+            req.ContentLength = bytes.Length;
+            using (var rs = req.GetRequestStream())
+                rs.Write(bytes, 0, bytes.Length);
+        }
+        try
+        {
+            using (var res = (HttpWebResponse)req.GetResponse())
+            using (var sr = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
+            {
+                var txt = sr.ReadToEnd();
+                return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(txt);
+            }
+        }
+        catch (WebException wex)
+        {
+            string errBody = "";
+            try
+            {
+                if (wex.Response != null)
+                    using (var sr = new StreamReader(wex.Response.GetResponseStream(), Encoding.UTF8))
+                        errBody = sr.ReadToEnd();
+            }
+            catch { }
+            throw new InvalidOperationException("Google Cloud API 请求失败：" + ExtractApiErrorMessage(errBody, wex.Message));
+        }
+    }
+
+    void SetInstanceScheduling(string zone, string model, int maxRunSeconds)
+    {
+        string token = Gcloud("auth print-access-token", 30000).Trim();
+        if (String.IsNullOrEmpty(token))
+            throw new InvalidOperationException("无法获取 Google Cloud 访问令牌，请在「设置」中重新登录。");
+
+        string url = "https://compute.googleapis.com/compute/v1/projects/" + config.projectId
+            + "/zones/" + zone + "/instances/" + config.instanceName + "/setScheduling";
+        string body = LauncherLogic.BuildSetSchedulingJson(model, maxRunSeconds);
+        var op = SendComputeRequest("POST", url, token, body, 30000);
+        if (op == null)
+            throw new InvalidOperationException("Google Cloud API 返回空响应。");
+
+        if (op.ContainsKey("status") && String.Equals(Convert.ToString(op["status"]), "DONE", StringComparison.OrdinalIgnoreCase))
+        {
+            if (op.ContainsKey("error") && op["error"] != null)
+                throw new InvalidOperationException("设置调度策略失败：" + ExtractApiErrorMessage(new JavaScriptSerializer().Serialize(op), "未知错误"));
+            return;
+        }
+
+        string opUrl = op.ContainsKey("selfLink") ? Convert.ToString(op["selfLink"]) : "";
+        if (String.IsNullOrWhiteSpace(opUrl) && op.ContainsKey("name"))
+        {
+            opUrl = "https://compute.googleapis.com/compute/v1/projects/" + config.projectId
+                + "/zones/" + zone + "/operations/" + Convert.ToString(op["name"]);
+        }
+        if (String.IsNullOrWhiteSpace(opUrl))
+            throw new InvalidOperationException("无法追踪 Google Cloud 异步操作状态。");
+
+        var deadline = DateTime.UtcNow.AddSeconds(60);
+        while (DateTime.UtcNow < deadline)
+        {
+            Thread.Sleep(1000);
+            var cur = SendComputeRequest("GET", opUrl, token, null, 20000);
+            if (cur != null && cur.ContainsKey("status") && String.Equals(Convert.ToString(cur["status"]), "DONE", StringComparison.OrdinalIgnoreCase))
+            {
+                if (cur.ContainsKey("error") && cur["error"] != null)
+                    throw new InvalidOperationException("设置调度策略失败：" + ExtractApiErrorMessage(new JavaScriptSerializer().Serialize(cur), "未知错误"));
+                return;
+            }
+        }
+        throw new TimeoutException("等待 Google Cloud 调度策略生效超时，请点击「刷新」确认当前状态。");
+    }
+
     VmInfo Describe(string zoneOverride = null, bool autoDiscover = true)
     {
         string zone = String.IsNullOrWhiteSpace(zoneOverride) ? config.zone : zoneOverride.Trim();
@@ -1493,7 +1723,7 @@ internal sealed class LauncherForm : Form
         try
         {
             raw = Gcloud("compute instances describe " + config.instanceName + LauncherLogic.CommonArgs(config, zone)
-                + " --format=\"value[separator=|](status,networkInterfaces[0].accessConfigs[0].natIP,lastStartTimestamp,scheduling.maxRunDuration.seconds,machineType,scheduling.provisioningModel)\"", 45000);
+                + " --format=\"value[separator=|](status,networkInterfaces[0].accessConfigs[0].natIP,lastStartTimestamp,scheduling.maxRunDuration.seconds,machineType,scheduling.provisioningModel,scheduling.preemptible)\"", 45000);
         }
         catch (Exception ex)
         {
@@ -1516,6 +1746,7 @@ internal sealed class LauncherForm : Form
         var info = LauncherLogic.ParseVm(raw);
         if (zoneOverride == null)
         {
+            lastKnownVmState = info.State;
             mayBeRunning = info.State != "TERMINATED" && info.State != "SUSPENDED";
             maxRunSeconds = info.MaxRunSeconds;
             bool changed = false;
@@ -1567,8 +1798,19 @@ internal sealed class LauncherForm : Form
             }
             catch (Exception ex)
             {
-                AddLog("error", "错误：" + LauncherLogic.TrimLog(ex.Message));
-                PushState("error", "操作未完成", "请切换到「日志」页查看详情，或重试操作。", false, 0, 0);
+                string trimmed = LauncherLogic.TrimLog(ex.Message);
+                AddLog("error", "错误：" + trimmed);
+                SendToUi(new Dictionary<string, object>
+                {
+                    { "type", "showInfoModal" },
+                    { "tone", "red" },
+                    { "title", "操作未完成" },
+                    { "desc", trimmed + "\n\n完整记录可在「日志」页复制。" }
+                });
+                if (!mayBeRunning && !tunnelConnected && lastKnownVmState == "TERMINATED")
+                    PushState("stopped", "云服务器已停止", "上次配置修改未成功，实例仍保持关机不计费。", false, 0, 0);
+                else
+                    PushState("error", "操作未完成", "请切换到「日志」页查看详情，或重试操作。", false, 0, 0);
             }
             finally { busy = false; }
         });
@@ -1611,6 +1853,11 @@ internal sealed class LauncherForm : Form
             PushState("running", "状态：" + v.State, "云端正在切换状态，稍等片刻再点「刷新」。", false, 0, 0);
             AddLog("warn", "状态：" + v.State);
         }
+        if (!zonesPrefetched)
+        {
+            zonesPrefetched = true;
+            ListCandidateZonesAsync();
+        }
     }
 
     static string FormatDurationLabel(int seconds)
@@ -1629,7 +1876,7 @@ internal sealed class LauncherForm : Form
             SendToUi(new Dictionary<string, object> { { "type", "showInfoModal" }, { "tone", "amber" }, { "title", "需要关机后才能修改" }, { "desc", "Google Cloud 限制必须在实例已停止（TERMINATED）状态下修改自动关机时长。" } });
             return;
         }
-        Gcloud(LauncherLogic.BuildSetSchedulingArgs(config, config.provisioningModel, hours * 3600), 60000);
+        SetInstanceScheduling(config.zone, config.provisioningModel, hours * 3600);
         var verified = Describe();
         var label = FormatDurationLabel(verified.MaxRunSeconds);
         PushState("stopped", "云服务器已停止", "自动关机保护已设为：" + label + "。现在不扣 GPU 费用。", false, 0, 0);
@@ -1657,13 +1904,19 @@ internal sealed class LauncherForm : Form
         {
             PushState("busy", "正在切换机型规格…", v.MachineType + " → " + mt + "（保留全部磁盘）。", true, 1, 45);
             Gcloud(LauncherLogic.BuildSetMachineTypeArgs(config, mt), 60000);
+            config.machineType = mt;
+            config.hourlyCostUsd = LauncherLogic.EstimateHourlyUsd(mt, config.provisioningModel, config.hourlyCostUsd);
+            PersistConfigSilently();
             AddLog("ok", "已切换机型规格：" + v.MachineType + " → " + mt);
         }
 
         if (!String.Equals(pm, LauncherLogic.NormalizeModel(v.ProvisioningModel), StringComparison.OrdinalIgnoreCase))
         {
             PushState("busy", "正在切换计费模式…", v.ProvisioningModel + " → " + pm + "（保留原有停机保护）。", true, 1, 70);
-            Gcloud(LauncherLogic.BuildSetSchedulingArgs(config, pm, v.MaxRunSeconds), 60000);
+            SetInstanceScheduling(config.zone, pm, v.MaxRunSeconds);
+            config.provisioningModel = pm;
+            config.hourlyCostUsd = LauncherLogic.EstimateHourlyUsd(config.machineType, pm, config.hourlyCostUsd);
+            PersistConfigSilently();
             AddLog("ok", "已切换计费模式：" + v.ProvisioningModel + " → " + pm);
         }
 
@@ -1790,7 +2043,7 @@ internal sealed class LauncherForm : Form
             if (desiredHours.HasValue && desiredHours.Value * 3600 != v.MaxRunSeconds)
             {
                 PushState("busy", "1/3 正在调整自动关机时长…", "设置本轮最长运行：" + FormatDurationLabel(desiredHours.Value * 3600) + "。", true, 1, 26);
-                Gcloud(LauncherLogic.BuildSetSchedulingArgs(config, v.ProvisioningModel, desiredHours.Value * 3600), 60000);
+                SetInstanceScheduling(config.zone, v.ProvisioningModel, desiredHours.Value * 3600);
                 maxRunSeconds = desiredHours.Value * 3600;
                 AddLog("ok", "已更新开机时长限制为：" + FormatDurationLabel(maxRunSeconds));
             }

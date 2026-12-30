@@ -464,7 +464,7 @@
   /* Modal & 时长选择 */
   .modal-backdrop { position: fixed; inset: 0; z-index: 100; background: var(--overlay-bg); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); display: flex; align-items: center; justify-content: center; padding: 20px; opacity: 0; pointer-events: none; transition: opacity 0.18s ease; }
   .modal-backdrop.open { opacity: 1; pointer-events: auto; }
-  .modal-box { width: 100%; max-width: 396px; background: var(--modal-bg); border: 1px solid var(--border-strong); border-radius: 18px; padding: 20px 20px 18px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.42); transform: scale(0.93) translateY(8px); transition: transform 0.24s var(--ease-spring); }
+  .modal-box { width: 100%; max-width: 408px; max-height: calc(100vh - 28px); overflow-y: auto; background: var(--modal-bg); border: 1px solid var(--border-strong); border-radius: 18px; padding: 16px 18px 15px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.42); transform: scale(0.93) translateY(8px); transition: transform 0.24s var(--ease-spring); }
   .modal-backdrop.open .modal-box { transform: scale(1) translateY(0); }
   .modal-icon { width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center; margin-bottom: 12px; background: var(--seg-bg); border: 1px solid var(--border); color: var(--text); }
   .modal-icon.amber { background: var(--amber-soft); border-color: rgba(245,158,11,0.3); color: var(--amber-text); }
@@ -475,7 +475,7 @@
   .modal-extra { margin-bottom: 2px; }
   .modal-actions { display: flex; flex-direction: column; gap: 8px; }
   .modal-actions.horizontal { flex-direction: row; justify-content: flex-end; }
-  .modal-btn { height: 38px; padding: 0 16px; border-radius: 11px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-family: var(--font-sans); font-size: 12.5px; font-weight: 600; cursor: pointer; transition: all 0.15s ease; }
+  .modal-btn { min-height: 38px; height: auto; padding: 8px 14px; line-height: 1.38; border-radius: 11px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-family: var(--font-sans); font-size: 12.5px; font-weight: 600; cursor: pointer; transition: all 0.15s ease; }
   .modal-btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--border-strong); }
   .modal-btn.primary { background: var(--primary-bg); color: var(--primary-fg); border-color: transparent; }
   .modal-btn.primary:hover:not(:disabled) { background: var(--primary-hover); }
@@ -498,8 +498,11 @@
   .spec-sel { width: 100%; height: 32px; padding: 0 9px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); font-family: var(--font-mono); font-size: 11px; outline: none; cursor: pointer; }
   .spec-sel option { background: #141418; color: #fafafa; }
   html[data-theme="light"] .spec-sel option { background: #ffffff; color: #18181b; }
-  .spec-btn-row { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+  .spec-btn-row { display: flex; justify-content: flex-end; gap: 6px; margin-top: 9px; }
   .spec-divider { height: 1px; background: var(--border); margin: 11px 0 9px; }
+  .spec-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px; border-radius: 9px; background: var(--seg-bg); border: 1px solid var(--border-subtle); margin-bottom: 10px; }
+  .spec-tab-btn { height: 28px; border: none; border-radius: 6.5px; background: transparent; color: var(--text-muted); font-family: var(--font-sans); font-size: 11.5px; font-weight: 600; cursor: pointer; transition: all 0.15s ease; }
+  .spec-tab-btn.active { background: var(--surface); color: var(--text); box-shadow: 0 1px 4px rgba(0,0,0,0.18); }
 
   .toast { position: fixed; left: 50%; bottom: 18px; transform: translate(-50%, 16px); z-index: 120; padding: 7px 14px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--primary-bg); color: var(--primary-fg); box-shadow: 0 10px 28px rgba(0,0,0,0.3); opacity: 0; pointer-events: none; transition: opacity 0.2s ease, transform 0.24s var(--ease-spring); }
   .toast.show { opacity: 1; transform: translate(-50%, 0); }
@@ -908,6 +911,7 @@
     runningSinceMs: null,
     maxRunSeconds: 3600,
     availableZones: [],
+    mayBeRunning: false,
     tunnelConnected: false,
     theme: 'dark',
     splashEnabled: true,
@@ -936,7 +940,12 @@
 
   function specSummary() {
     const m = state.config.provisioningModel === 'STANDARD' ? '按需' : 'SPOT';
-    return (state.config.zone || 'asia-northeast1-c') + ' · ' + m;
+    const mt = (state.config.machineType || 'g2-standard-4').replace('g2-standard-', 'g2-');
+    return mt + ' · ' + m + ' · ' + (state.config.zone || 'asia-northeast1-c');
+  }
+
+  function canEditWhileStopped() {
+    return state.uiState === 'stopped' || (state.uiState === 'error' && !state.runningSinceMs);
   }
 
   const $ = (id) => document.getElementById(id);
@@ -1162,6 +1171,7 @@
       el.vramSub.textContent = specSummary();
     }
     if (typeof data.tunnelConnected === 'boolean') state.tunnelConnected = data.tunnelConnected;
+    if (typeof data.mayBeRunning === 'boolean') state.mayBeRunning = data.mayBeRunning;
 
     el.heroTitle.textContent = data.title || '';
     el.heroSub.textContent = data.sub || '';
@@ -1234,15 +1244,21 @@
         pill.classList.add('is-red');
         el.statusText.textContent = '需要检查';
         ambient = 'var(--ambient-red)';
-        el.btnPrimaryText.textContent = '重试检查并启动';
-        el.btnStopText.textContent = '停止虚拟机（停计费）';
-        el.btnStop.disabled = false;
-        el.btnStop.classList.add('btn-danger');
+        el.btnPrimaryText.textContent = '重新检查状态';
+        if (state.mayBeRunning) {
+          el.btnStopText.textContent = '停止虚拟机（停计费）';
+          el.btnStop.disabled = false;
+          el.btnStop.classList.add('btn-danger');
+        } else {
+          el.btnStopText.textContent = '已关机，无需停止';
+          el.btnStop.disabled = true;
+          el.btnStop.classList.remove('btn-danger');
+        }
         el.safetyBar.classList.add('err');
         el.safetyText.textContent = '遇到问题？切换到「日志」页可一键复制详情。';
       } else {
         el.statusText.textContent = '未检查';
-        el.btnPrimaryText.textContent = '检查并启动 ComfyUI';
+        el.btnPrimaryText.textContent = '重新检查状态';
         el.btnStopText.textContent = '停止虚拟机（停计费）';
         el.btnStop.disabled = false;
         el.btnStop.classList.add('btn-danger');
@@ -1283,9 +1299,7 @@
       }
       el.vramBar.style.width = '0%';
       el.vramVal.textContent = state.config.gpuLabel || 'Cloud GPU';
-      el.vramSub.textContent = state.uiState === 'stopped'
-        ? (state.config.provisioningModel === 'SPOT' ? 'GCP Spot · 抢占式 GPU' : 'GCP 按需 GPU 实例')
-        : '连接隧道后显示实时显存';
+      el.vramSub.textContent = state.uiState === 'stopped' ? specSummary() : '连接隧道后显示实时显存';
       return;
     }
     state.tunnelConnected = true;
@@ -1536,14 +1550,23 @@
     customInput.min = '1'; customInput.max = '24'; customInput.step = '1'; customInput.placeholder = '1-24';
     customInput.disabled = !!disabled;
     customInput.addEventListener('input', () => {
-      const v = parseInt(customInput.value, 10);
-      if (!isNaN(v) && v >= 1 && v <= 24) {
-        selected = v;
+      const raw = customInput.value.trim();
+      if (!raw) return;
+      const num = Number(raw);
+      if (Number.isInteger(num) && num >= 1 && num <= 24) {
+        selected = num;
         chips.forEach((c) => c.btn.classList.toggle('active', c.h === selected));
         const usd = selected * rate;
         note.className = 'dur-cost-note';
         note.textContent = '最多运行 ' + selected + ' 小时后自动停机（不删盘），封顶估算约 $' + usd.toFixed(2) + '（约 ¥' + (usd * UsdToCny).toFixed(1) + '）。';
+      } else {
+        note.className = 'dur-cost-note warn';
+        note.textContent = '请输入 1–24 之间的整数小时数；如需取消自动停机，请点上方「不限时」。';
       }
+    });
+    customInput.addEventListener('blur', () => {
+      customInput.value = selected > 0 ? String(selected) : '';
+      renderSelection();
     });
     const lab2 = document.createElement('span');
     lab2.textContent = '小时（1–24 整数）';
@@ -1557,19 +1580,19 @@
 
   function openDurationModal() {
     if (state.busy) { showToast('操作进行中，请稍候'); return; }
-    const isStopped = state.uiState === 'stopped';
+    const canEdit = canEditWhileStopped();
     const isRunning = state.uiState === 'connected' || state.uiState === 'running';
-    const picker = buildDurationPicker(currentHoursRounded(), !isStopped);
+    const picker = buildDurationPicker(currentHoursRounded(), !canEdit);
     showModal({
       tone: isRunning ? 'amber' : '',
       icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
       title: '调整自动关机时长',
-      desc: isStopped
+      desc: canEdit
         ? '可设为 1–24 小时或不限时；仅更新云端策略，不会开机。'
         : (isRunning ? 'Google Cloud 要求在关机状态下才能修改自动停机时长，请先停止虚拟机。' : '请先点击「刷新」确认虚拟机处于已关机状态后再修改。'),
       extraNode: picker.node,
       horizontal: true,
-      buttons: isStopped
+      buttons: canEdit
         ? [{ text: '取消' }, { text: '保存设置', kind: 'primary', onClick: () => post('setDuration', { hours: picker.getHours() }) }]
         : [{ text: '知道了', kind: 'primary' }]
     });
@@ -1577,7 +1600,7 @@
 
   function openSpecModal() {
     if (state.busy) { showToast('操作进行中，请稍候'); return; }
-    const isStopped = state.uiState === 'stopped';
+    const canEdit = canEditWhileStopped();
     const isRunning = state.uiState === 'connected' || state.uiState === 'running';
     let selModel = state.config.provisioningModel === 'STANDARD' ? 'STANDARD' : 'SPOT';
     let selMt = MachinePrices[state.config.machineType] ? state.config.machineType : 'g2-standard-4';
@@ -1585,84 +1608,106 @@
     const box = document.createElement('div');
     box.className = 'dur-picker';
 
+    const tabs = document.createElement('div');
+    tabs.className = 'spec-tabs';
+    const tSpec = document.createElement('button');
+    tSpec.type = 'button'; tSpec.className = 'spec-tab-btn active'; tSpec.textContent = '规格与模式';
+    const tZone = document.createElement('button');
+    tZone.type = 'button'; tZone.className = 'spec-tab-btn'; tZone.textContent = '无损换区';
+    tabs.appendChild(tSpec); tabs.appendChild(tZone);
+    box.appendChild(tabs);
+
+    const paneSpec = document.createElement('div');
     const sec1Head = document.createElement('div');
     sec1Head.className = 'dur-picker-head';
     sec1Head.innerHTML = '<span>计费模式（原地秒切）</span><span id="specPriceHint"></span>';
-    box.appendChild(sec1Head);
+    paneSpec.appendChild(sec1Head);
 
     const modelRow = document.createElement('div');
     modelRow.className = 'spec-grid-2';
     const btnSpot = document.createElement('button');
-    btnSpot.type = 'button'; btnSpot.className = 'dur-chip'; btnSpot.textContent = 'SPOT 抢占式（省钱）'; btnSpot.disabled = !isStopped;
+    btnSpot.type = 'button'; btnSpot.className = 'dur-chip'; btnSpot.textContent = 'SPOT 抢占式'; btnSpot.disabled = !canEdit;
     const btnStd = document.createElement('button');
-    btnStd.type = 'button'; btnStd.className = 'dur-chip'; btnStd.textContent = 'STANDARD 按需（稳库存）'; btnStd.disabled = !isStopped;
+    btnStd.type = 'button'; btnStd.className = 'dur-chip'; btnStd.textContent = 'STANDARD 按需'; btnStd.disabled = !canEdit;
     modelRow.appendChild(btnSpot); modelRow.appendChild(btnStd);
-    box.appendChild(modelRow);
+    paneSpec.appendChild(modelRow);
 
     const secMtHead = document.createElement('div');
     secMtHead.className = 'dur-picker-head';
-    secMtHead.style.marginTop = '9px';
-    secMtHead.innerHTML = '<span>机型规格（单卡 L4 24GB）</span><span>保留全部盘</span>';
-    box.appendChild(secMtHead);
+    secMtHead.style.marginTop = '10px';
+    secMtHead.innerHTML = '<span>单卡 L4 规格（24G 显存）</span><span>保留全部盘</span>';
+    paneSpec.appendChild(secMtHead);
 
     const mtGrid = document.createElement('div');
     mtGrid.className = 'spec-grid-2';
     const mtBtns = [];
     Object.keys(MachinePrices).forEach((mt) => {
       const b = document.createElement('button');
-      b.type = 'button'; b.className = 'dur-chip'; b.disabled = !isStopped;
+      b.type = 'button'; b.className = 'dur-chip'; b.disabled = !canEdit;
       b.textContent = mt.replace('g2-standard-', 'g2-') + ' · ' + MachinePrices[mt].ram + ' RAM';
       b.addEventListener('click', () => { selMt = mt; renderSpec(); });
       mtGrid.appendChild(b);
       mtBtns.push({ mt: mt, btn: b });
     });
-    box.appendChild(mtGrid);
+    paneSpec.appendChild(mtGrid);
+
+    const specNote = document.createElement('div');
+    specNote.className = 'dur-cost-note';
+    specNote.id = 'specModeNote';
+    paneSpec.appendChild(specNote);
 
     const applyRow = document.createElement('div');
     applyRow.className = 'spec-btn-row';
     const btnApplySpec = document.createElement('button');
-    btnApplySpec.type = 'button'; btnApplySpec.className = 'btn-sm solid'; btnApplySpec.textContent = '应用规格与模式'; btnApplySpec.disabled = !isStopped;
+    btnApplySpec.type = 'button'; btnApplySpec.className = 'btn-sm solid'; btnApplySpec.textContent = '应用规格与模式'; btnApplySpec.disabled = !canEdit;
     btnApplySpec.addEventListener('click', () => {
       closeModal();
       post('updateInstanceConfig', { machineType: selMt, provisioningModel: selModel, startAfter: false });
     });
     applyRow.appendChild(btnApplySpec);
-    box.appendChild(applyRow);
+    paneSpec.appendChild(applyRow);
+    box.appendChild(paneSpec);
 
-    const div = document.createElement('div');
-    div.className = 'spec-divider';
-    box.appendChild(div);
-
+    const paneZone = document.createElement('div');
+    paneZone.style.display = 'none';
     const secZoneHead = document.createElement('div');
     secZoneHead.className = 'dur-picker-head';
-    secZoneHead.innerHTML = '<span>无损换区（机器镜像迁移）</span><span>当前：' + (state.config.zone || '') + '</span>';
-    box.appendChild(secZoneHead);
+    secZoneHead.innerHTML = '<span>目标可用区</span><span>当前：' + (state.config.zone || '') + '</span>';
+    paneZone.appendChild(secZoneHead);
 
     const zoneSel = document.createElement('select');
     zoneSel.className = 'spec-sel';
     zoneSel.id = 'specZoneSelect';
-    zoneSel.disabled = !isStopped;
+    zoneSel.disabled = !canEdit;
     const autoOpt = document.createElement('option');
     autoOpt.value = '__AUTO__';
     autoOpt.textContent = '自动寻找同区域有货可用区（推荐）';
     zoneSel.appendChild(autoOpt);
-    (state.availableZones || []).forEach((z) => {
-      if (z === state.config.zone) return;
-      const o = document.createElement('option');
-      o.value = z; o.textContent = z;
-      zoneSel.appendChild(o);
-    });
-    box.appendChild(zoneSel);
+    const others = (state.availableZones || []).filter((z) => z !== state.config.zone);
+    if (others.length === 0) {
+      const loadingOpt = document.createElement('option');
+      loadingOpt.value = '';
+      loadingOpt.disabled = true;
+      loadingOpt.textContent = '正在查询同区域可用区…';
+      zoneSel.appendChild(loadingOpt);
+    } else {
+      others.forEach((z) => {
+        const o = document.createElement('option');
+        o.value = z; o.textContent = z;
+        zoneSel.appendChild(o);
+      });
+    }
+    paneZone.appendChild(zoneSel);
 
     const note = document.createElement('div');
     note.className = 'dur-cost-note';
-    note.textContent = '通过临时机器镜像无损迁移磁盘与 SSH 配置（约 3–5 分钟），新实例 RUNNING 后自动清理旧盘与临时镜像。';
-    box.appendChild(note);
+    note.textContent = '通过临时机器镜像无损迁移磁盘与 SSH 指纹（约 3–5 分钟）；新实例 RUNNING 后才删除旧实例并自动清理临时镜像。';
+    paneZone.appendChild(note);
 
     const migRow = document.createElement('div');
     migRow.className = 'spec-btn-row';
     const btnMig = document.createElement('button');
-    btnMig.type = 'button'; btnMig.className = 'btn-sm solid'; btnMig.textContent = '开始无损换区并开机'; btnMig.disabled = !isStopped;
+    btnMig.type = 'button'; btnMig.className = 'btn-sm solid'; btnMig.textContent = '开始无损换区并开机'; btnMig.disabled = !canEdit;
     btnMig.addEventListener('click', () => {
       const val = zoneSel.value;
       closeModal();
@@ -1670,7 +1715,18 @@
       else post('migrateZone', { targetZone: val, autoPick: false });
     });
     migRow.appendChild(btnMig);
-    box.appendChild(migRow);
+    paneZone.appendChild(migRow);
+    box.appendChild(paneZone);
+
+    tSpec.addEventListener('click', () => {
+      tSpec.classList.add('active'); tZone.classList.remove('active');
+      paneSpec.style.display = ''; paneZone.style.display = 'none';
+    });
+    tZone.addEventListener('click', () => {
+      tZone.classList.add('active'); tSpec.classList.remove('active');
+      paneZone.style.display = ''; paneSpec.style.display = 'none';
+      post('listZones');
+    });
 
     function renderSpec() {
       btnSpot.classList.toggle('active', selModel === 'SPOT');
@@ -1679,6 +1735,16 @@
       const p = MachinePrices[selMt][selModel];
       const hint = box.querySelector('#specPriceHint');
       if (hint) hint.textContent = '预计 $' + p.toFixed(2) + '/h';
+      const sn = box.querySelector('#specModeNote');
+      if (sn) {
+        sn.className = selModel === 'STANDARD' ? 'dur-cost-note warn' : 'dur-cost-note';
+        sn.textContent = selModel === 'STANDARD'
+          ? '按需版库存更稳、不会被抢占，但单价高于 SPOT；用完可随时切回 SPOT。'
+          : 'SPOT 抢占式更省钱，高峰期可能临时缺货或被回收；可切到「无损换区」避开缺货区。';
+      }
+      const isSame = (selMt === state.config.machineType) && (selModel === (state.config.provisioningModel === 'STANDARD' ? 'STANDARD' : 'SPOT'));
+      btnApplySpec.disabled = !canEdit || isSame;
+      btnApplySpec.textContent = isSame ? '当前已是此配置' : '应用规格与模式';
     }
     btnSpot.addEventListener('click', () => { selModel = 'SPOT'; renderSpec(); });
     btnStd.addEventListener('click', () => { selModel = 'STANDARD'; renderSpec(); });
@@ -1688,9 +1754,9 @@
       tone: isRunning ? 'amber' : '',
       icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>',
       title: '实例规格与可用区',
-      desc: isStopped
-        ? '可按需求切换 L4 机型/计费模式，或无损迁移到同区域其它有货可用区。'
-        : (isRunning ? 'Google Cloud 要求先停止虚拟机，才能修改规格、计费模式或换区。' : '请先点击「刷新」确认实例处于已关机状态。'),
+      desc: canEdit
+        ? '仅修改云端配置，保留磁盘与 SSH 配置。'
+        : (isRunning ? 'Google Cloud 要求先停止虚拟机，才能修改规格、模式或换区。' : '请先点击「刷新」确认实例处于已关机状态。'),
       extraNode: box,
       horizontal: true,
       buttons: [{ text: '关闭' }]
@@ -1776,6 +1842,7 @@
     if (state.uiState === 'unconfigured') { switchTab('settings'); return; }
     if (state.uiState === 'connected' && state.tunnelConnected) post('openUi');
     else if (state.uiState === 'running') post('startConfirmed');
+    else if (state.uiState === 'error' || state.uiState === 'unknown') post('refresh');
     else showStartConfirm();
   });
   el.btnStop.addEventListener('click', () => { if (!state.busy && !el.btnStop.disabled) showStopConfirm(); });
@@ -1891,13 +1958,24 @@
           ao.value = '__AUTO__';
           ao.textContent = '自动寻找同区域有货可用区（推荐）';
           sel.appendChild(ao);
-          state.availableZones.forEach((z) => {
-            if (z === state.config.zone) return;
-            const o = document.createElement('option');
-            o.value = z; o.textContent = z;
-            sel.appendChild(o);
-          });
-          if (prev) sel.value = prev;
+          let hasPrev = false;
+          const others = state.availableZones.filter((z) => z !== state.config.zone);
+          if (others.length === 0) {
+            const loadingOpt = document.createElement('option');
+            loadingOpt.value = '';
+            loadingOpt.disabled = true;
+            loadingOpt.textContent = '暂无其他同区域可用区';
+            sel.appendChild(loadingOpt);
+          } else {
+            others.forEach((z) => {
+              const o = document.createElement('option');
+              o.value = z; o.textContent = z;
+              if (z === prev) hasPrev = true;
+              sel.appendChild(o);
+            });
+          }
+          if (prev === '__AUTO__' || hasPrev) sel.value = prev;
+          else sel.value = '__AUTO__';
         }
         break;
       case 'showStockoutModal':

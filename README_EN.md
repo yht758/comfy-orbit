@@ -89,7 +89,7 @@ flowchart LR
 - An SSH private key and verified `known_hosts` file (a restricted port-forwarding-only key is strongly recommended).
 
 ### Option A: Download Release (Recommended)
-1. Download `ComfyOrbit-v1.1.0-win-x64.zip` from [**Releases**](https://github.com/yht758/comfy-orbit/releases/latest).
+1. Download `ComfyOrbit-v1.1.1-win-x64.zip` from [**Releases**](https://github.com/yht758/comfy-orbit/releases/latest).
 2. Extract and run `ComfyOrbit.exe` (optionally verify integrity using `SHA256SUMS.txt`).
 3. Open **Settings**, complete `gcloud` login if needed, fill in your instance & SSH details, and click **Save**.
 

@@ -5,6 +5,18 @@ All notable changes to **ComfyOrbit** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.1.1] - 2026-12-30
+
+### Fixed
+- **SPOT ↔ STANDARD Provisioning Model Switch (`preemptionNoticeDuration`)**: Switched scheduling updates to the Compute Engine REST API `setScheduling` (with TLS 1.2 and inherited system proxy), explicitly sending `"preemptionNoticeDuration": null` when moving to `STANDARD`. Fixes both `For preemptible, only allowed provisioning_model value is SPOT` and `Invalid value for field 'resource.preemptionNoticeDuration': ''. Preemption notice duration can only be set for Spot VMs.`
+- **Zone Migration Command Flag**: Removed unsupported `--preemptible` / `--no-preemptible` flags from `gcloud compute instances create --source-machine-image` (only `--provisioning-model` is required).
+- **Provisioning Model Fallback Detection**: Added `scheduling.preemptible` as a 7th column in `instances describe` so `STANDARD` VMs are never mislabeled as `SPOT` when `provisioningModel` is empty.
+- **Error Modal, Stopped-State Guard & Safe Retry**: Show detailed API/CLI errors in a popup modal; keep stopped-state UI clean after a failed config update instead of flipping the dashboard to red; change `error` / `unknown` primary action to `重新检查状态` to prevent accidental boot prompts.
+- **Auto-Detect External Stop / Preemption**: When an active tunnel disconnects, silently verify VM status via `Describe()` and automatically release the local tunnel and return to `stopped` if the VM reached `TERMINATED` / `SUSPENDED`.
+- **UTF-8 & Non-Interactive `gcloud` Execution**: Enforced UTF-8 stdout/stderr decoding, `CLOUDSDK_CORE_DISABLE_PROMPTS=1`, and `PYTHONIOENCODING=utf-8` to prevent garbled output or interactive hangs on Windows.
+- **Fast Zone Lookup, Prefetch & Compact Tabbed Modal**: Replaced slow `compute machine-types list` scans with `compute regions describe` (~1.8s), prefetched sibling zones after the first status refresh, split the spec/zone modal into two tabs (`规格与模式` | `无损换区`) with scrolling and no-op button guarding, persisted config changes step-by-step, and validated custom auto-shutdown hours (`1–24` integer with blur rollback).
+- **Expanded Self-Tests**: Added checks for `BuildSetSchedulingJson` (SPOT/STANDARD × limited/unlimited), updated `BuildCreateFromMachineImageArgs` assertions, and `ParseVm` fallback inference.
+
 ## [v1.1.0] - 2026-12-28
 
 ### Added
